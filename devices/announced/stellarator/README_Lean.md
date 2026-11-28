@@ -42,7 +42,7 @@ and its decomposition into 40 manifolds of 27 qubits.
 | K4 cluster | `k4_all_to_all` | every block pair in a module shares 2 or more bonds, 32 K4 bonds per module |
 | Toroidal ring | `toroidal_ring` | 20 seam bonds on each of the 10 module boundaries |
 | Cycle rank | `nonroot_count`, `cycle_rank` | spanning forest of 1040 bonds, `1100 − 1080 + 40 = 60` |
-| Block cycles | `loop_lengths`, `block_cycles_independent` | 60 cycles (50 radial 8-cycles, 10 cap 4-cycles), GF(2)-independent |
+| Block cycles | `loop_lengths`, `block_cycles_internal`, `block_cycles_independent` | 60 cycles (50 radial 8-cycles, 10 cap 4-cycles), all block-internal and GF(2)-independent |
 
 ### 1.3 Flux sector
 
@@ -82,11 +82,11 @@ and its decomposition into 40 manifolds of 27 qubits.
 | Part | Checked by |
 | :--- | :--- |
 | `Pauli.lean`, `Resources.lean`, the general lemmas, all reductions from certificates to statements | Lean kernel (`propext`, `Classical.choice`, `Quot.sound`) |
-| Finite checks over the data (37 lemmas) | `native_decide`: compiled evaluation, adds one axiom per lemma |
+| Finite checks over the data (38 lemmas) | `native_decide`: compiled evaluation, adds one axiom per lemma |
 | Data | `scripts/gen_lean_data.py` copies the manifest; BFS trees, depths, bipartition and the independence order are hints that Lean re-checks |
 
 `#print axioms Stellarator.modular_kitaev_stellarator` lists the three standard axioms and
-16 `native_decide` lemmas. Non-vacuity: recolouring each repair-string letter `c ↦ c + 1`
+19 `native_decide` lemmas. Non-vacuity: recolouring each repair-string letter `c ↦ c + 1`
 makes 196 of the first 200 strings anticommute with some loop, so the checks discriminate.
 
 Out of scope: ground-state energies, Majorana dynamics, PyQrack precision, baths and the
