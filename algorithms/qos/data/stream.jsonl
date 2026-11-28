@@ -1,0 +1,8 @@
+{"cmd": "stream", "n": 8, "N": 256, "M": 4096, "M_over_N": 16.0, "func": "random", "gates": 2011, "seconds": 0.022, "gates_per_s": 90093, "F_vs_dense_same_stream": 1.0, "F_vs_true_oracle": 0.739504}
+{"cmd": "stream", "n": 8, "N": 256, "M": 16384, "M_over_N": 64.0, "func": "random", "gates": 8571, "seconds": 0.09, "gates_per_s": 95649, "F_vs_dense_same_stream": 0.999999, "F_vs_true_oracle": 0.925852}
+{"cmd": "stream", "n": 10, "N": 1024, "M": 16384, "M_over_N": 16.0, "func": "random", "gates": 8157, "seconds": 0.106, "gates_per_s": 77032, "F_vs_dense_same_stream": 0.999999, "F_vs_true_oracle": 0.768385}
+{"cmd": "stream", "n": 10, "N": 1024, "M": 65536, "M_over_N": 64.0, "func": "random", "gates": 31920, "seconds": 0.422, "gates_per_s": 75580, "F_vs_dense_same_stream": 0.999999, "F_vs_true_oracle": 0.924907}
+{"cmd": "stream", "n": 12, "N": 4096, "M": 65536, "M_over_N": 16.0, "func": "random", "gates": 32536, "seconds": 0.542, "gates_per_s": 60056, "F_vs_dense_same_stream": 1.0, "F_vs_true_oracle": 0.754811}
+{"cmd": "stream", "n": 12, "N": 4096, "M": 262144, "M_over_N": 64.0, "func": "random", "gates": 126196, "seconds": 2.254, "gates_per_s": 55980, "F_vs_dense_same_stream": 0.999999, "F_vs_true_oracle": 0.929662}
+{"cmd": "stream", "n": 14, "N": 16384, "M": 262144, "M_over_N": 16.0, "func": "random", "gates": 131506, "seconds": 2.745, "gates_per_s": 47903, "F_vs_dense_same_stream": 1.0, "F_vs_true_oracle": 0.753381}
+{"cmd": "stream", "n": 14, "N": 16384, "M": 1048576, "M_over_N": 64.0, "func": "random", "gates": 527513, "seconds": 11.328, "gates_per_s": 46567, "F_vs_dense_same_stream": 0.999999, "F_vs_true_oracle": 0.922931}

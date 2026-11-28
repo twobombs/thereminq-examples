@@ -8,7 +8,7 @@ The `algorithms/` domain of the **ThereminQ-examples** repository houses referen
 
 ## 1. Taxonomic Overview & Directory Index
 
-The nineteen modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
+The twenty modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
 
 | Directory | Algorithmic Domain | Primary Simulation Backend(s) | Key Theoretical & Verified References |
 | :--- | :--- | :--- | :--- |
@@ -22,6 +22,7 @@ The nineteen modules within `algorithms/` are organized into five thematic pilla
 | [`qft/`](./qft/) | Semiclassical Quantum Fourier Transform & QFT Condensates | `pyqrack`, `numpy` | [[19]](#ref-19) `quant-ph/9511007`, [[20]](#ref-20) `quant-ph/0001066`, [[21]](#ref-21) `quant-ph/0205095`, [[22]](#ref-22) `2304.14969` |
 | [`qhrf/`](./qhrf/) | QHRF Coherence-Enhancement Models (exploratory) | `pyqrack`, `qiskit_aer` | [[8]](#ref-8) `quant-ph/9605011`, [[22]](#ref-22) `2304.14969` |
 | [`qllm-audit/`](./qllm-audit/) | Quantum & Cryptographic Auditing of Large Language Models | `torch`, `scipy`, `qiskit` | [[7]](#ref-7) `quant-ph/9508027`, [[23]](#ref-23) `2204.06974`, [[24]](#ref-24) `2302.12173`, [[25]](#ref-25) `2306.05499` |
+| [`qos/`](./qos/) | Quantum Oracle Sketching: Streaming Classical Data into Coherent Queries | `pyqrack` (`QrackSimulator`, `QrackBridge`), `numpy`, `scipy` | [[55]](#ref-55) `2604.07639`, [[56]](#ref-56) `1411.5729` |
 | [`qvml/`](./qvml/) | Quantum Variational Machine Learning & Tensor Contraction | `quimb`, `pyqrackising`, `pyqrack` (QrackNeuron), `vedo` | [[26]](#ref-26) `quant-ph/0511069`, [[27]](#ref-27) `1811.12926`, [[28]](#ref-28) `2002.01935` |
 | [`qwscatter/`](./qwscatter/) | 1D & 2D Quantum Walk Scattering Dynamics | `pyqrack`, `qiskit_aer` | [[29]](#ref-29) `quant-ph/0303081`, [[30]](#ref-30) `0806.1972` |
 | [`rcs/`](./rcs/) | Distributed Automatic Circuit Elision (ACE) for RCS | `pyqrack` (`QrackAceBackend`) | [[31]](#ref-31) `1608.00263`, [[32]](#ref-32) `1910.11333`, [[33]](#ref-33) `2005.02464`, [[34]](#ref-34) `2112.01657`, [[35]](#ref-35) `2211.03999`, [[36]](#ref-36) `2211.13267`, [[37]](#ref-37) `2304.11119`, [[38]](#ref-38) `2306.16659`, [[39]](#ref-39) `2406.18889` |
@@ -88,6 +89,11 @@ The nineteen modules within `algorithms/` are organized into five thematic pilla
 *   **Scripts:** [`dissipate-ancilaries.py`](./vqe-qml-dissipate/dissipate-ancilaries.py)
 *   **Methodology:** Investigates non-unitary, dissipative ansatz constructions designed to circumvent the exponential concentration of cost-function gradients known as the *barren plateau* phenomenon [[46]](#ref-46), [[47]](#ref-47), [[48]](#ref-48). Following Zapusek *et al.* [[49]](#ref-49), ancillary qubits are entangled with the system register and periodically reset mid-circuit to shed entropy and bound subsystem entanglement, with the aim of preserving polynomially scaling gradient variances $\text{Var}[\partial_k C]$ across increasing qubit widths. Expectation values are evaluated through Qiskit's `Estimator` on the `PyQrackSimulator` backend.
 *   **Verified References:** [[46]](#ref-46) [arXiv:1803.11173](https://arxiv.org/abs/1803.11173), [[47]](#ref-47) [arXiv:2007.14384](https://arxiv.org/abs/2007.14384), [[48]](#ref-48) [arXiv:2010.15968](https://arxiv.org/abs/2010.15968), [[49]](#ref-49) [arXiv:2507.02043](https://arxiv.org/abs/2507.02043).
+
+#### `qos/`: Quantum Oracle Sketching on PyQrack
+*   **Scripts:** [`qos_qrack.py`](./qos/qos_qrack.py), [`qos_tables.py`](./qos/qos_tables.py)
+*   **Methodology:** Gate-by-gate simulation of the streaming oracle construction of Zhao *et al.* [[55]](#ref-55): every classical sample $(x, f(x))$ becomes one multi-controlled phase $\exp(i\pi N f(x)|x\rangle\langle x|/M)$ and is discarded. Measures the sample-complexity scaling of the Boolean sketch, runs Bernstein-Vazirani and Forrelation [[56]](#ref-56) end to end on sketched oracles, and places the sketched register across `QrackBridge` patches (flag chain, two bridged CNOTs per cut per sample), the ghost loom and the mean-field hard cut. The bond dimension needed across a cut equals the Schmidt rank of the oracle state there; for low-rank data, bond truncation removes sampling noise.
+*   **Verified References:** [[55]](#ref-55) [arXiv:2604.07639](https://arxiv.org/abs/2604.07639), [[56]](#ref-56) [arXiv:1411.5729](https://arxiv.org/abs/1411.5729).
 
 #### `vqls/`: Variational Quantum Linear Solver for Finite-Element Scattering
 *   **Scripts:** [`vqls.py`](./vqls/vqls.py); paper copy [`1731241185612.pdf`](./vqls/1731241185612.pdf) [[54]](#ref-54)
@@ -375,3 +381,7 @@ Every arXiv identifier below was checked against its official arXiv record (titl
 <a id="ref-53"></a>**[53]** S. Aaronson and L. Chen, "Complexity-Theoretic Foundations of Quantum Supremacy Experiments," *Proceedings of the 32nd Computational Complexity Conference (CCC)*, LIPIcs **79**, 22 (2017), [arXiv:1612.05903](https://arxiv.org/abs/1612.05903).
 
 <a id="ref-54"></a>**[54]** T. Pellerin, R. van Gaalen, and R. I. A. Harmanny, "Radar Cross Section Estimation using the Variational Quantum Linear Solver Algorithm," *Proceedings of the 21st European Radar Conference (EuRAD)* (2024); copy in [`vqls/1731241185612.pdf`](./vqls/1731241185612.pdf).
+
+<a id="ref-55"></a>**[55]** H. Zhao, A. Zlokapa, H. Neven, R. Babbush, J. Preskill, J. R. McClean, and H.-Y. Huang, "Exponential quantum advantage in processing massive classical data," (2026), [arXiv:2604.07639](https://arxiv.org/abs/2604.07639).
+
+<a id="ref-56"></a>**[56]** S. Aaronson and A. Ambainis, "Forrelation: A Problem that Optimally Separates Quantum from Classical Computing," *Proceedings of the 47th Annual ACM Symposium on Theory of Computing (STOC)*, 307-316 (2015), [arXiv:1411.5729](https://arxiv.org/abs/1411.5729).
