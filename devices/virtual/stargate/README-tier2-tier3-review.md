@@ -1,4 +1,6 @@
-# Review: ER-GATE Tier 2 & Tier 3 Requirements Research and Codebase Mapping
+# Review: ER-GATE Tier 2 & Tier 3 Requirements Research and Codebase Mapping [Gemini 4 Carbon]
+
+**Reviewed by:** Aryan Blaauw `[Gemini 4 Carbon]` · Nov 29, 2026
 
 **Scope reviewed**
 - Research report: [`ER-GATE Tiers 2 and 3 requirements research on PyQrack and ThereminQ.pdf`](ER-GATE%20Tiers%202%20and%203%20requirements%20research%20on%20PyQrack%20and%20ThereminQ.pdf) (commit `e0a4dc5`, Nov 29, 2026)
