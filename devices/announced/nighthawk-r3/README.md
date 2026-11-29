@@ -6,11 +6,11 @@ One script for every Nighthawk simulation in `devices/released/nighthawk`, plus 
 
 | | |
 |---|---|
-| Script | `nighthawk_qrack.py`, 20,680 lines |
+| Script | `nighthawk_qrack.py`, 20,709 lines |
 | Colab | [`nighthawk_qrack_colab.ipynb`](nighthawk_qrack_colab.ipynb) ([Open in Colab](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/devices/announced/nighthawk-r3/nighthawk_qrack_colab.ipynb)) |
 | Viewers | `nighthawk_graph.py` (the `dual-nighthawk` version plus view 29, `--poster` for `field run` records and `--ghz-poster` for GHZ per chiplet and `--lab-poster` for the configuration lab, sections 3.4, 3.5 and 3.7), `nighthawk_3dgraph.py` (unchanged) |
 | Entry point | `nighthawk_qrack.py` only. The per-folder scripts and their forwarding wrappers (`nighthawk_ghz.py`, `nighthawk_cloverfield.py`, `nighthawk_erepr.py`) are no longer used and can be deleted |
-| Data | [`BlueQubitDev/rcs-nighthawk`](https://github.com/BlueQubitDev/rcs-nighthawk) next to the script, `--repo`, or `$NIGHTHAWK_REPO` |
+| Data | [`BlueQubitDev/rcs-nighthawk`](https://github.com/BlueQubitDev/rcs-nighthawk) next to the script, `--repo`, or `$NIGHTHAWK_REPO`; the 78-qubit release (`33fbdd0`) and the earlier 61-qubit one (`b9dd86b`) both load (section 6.3) |
 | Simulator | PyQrack: `QrackSimulator`, `QrackAceBackend`, `QrackBridge` |
 | Acceleration | OpenCL or CPU. No CUDA. |
 | Detail | `METHODOLOGY.md`, `RESULTS.md` and the long README of `dual-nighthawk` and `erepr-nighthawk` stay valid; only the command prefix changes (section 2) |
@@ -805,7 +805,7 @@ Run on CPU (OpenCL hidden), Python 3.13, PyQrack 2.30.6 from pip, Qiskit 2.6.2, 
 | Undefined names (pyflakes) | none; 18 messages, the same 18 as the three sources together |
 | `nq.` / `cf.` references rewritten | 84 in `field`, 33 in `erepr`; none shadowed by a local |
 | Placements `nighthawk120`, `nighthawk120w` | 120 distinct sites each, no coupler between patches without a seam |
-| `selftest` | 14 / 14, 70 s |
+| `selftest` | 14 / 14 on both releases (section 6.3); 70 s on the 61-qubit release |
 | `ghz selftest` | 20 / 20, 9 s |
 | `field selftest` | 15 / 15 ([12] topologies, [13] `--link-port`, [14] device presets, [15] `--stack`) |
 | `lab --selftest` | 10 / 10 |
@@ -842,6 +842,51 @@ Shots from bridge runs under PyQrack 2.30 are therefore a different draw from th
 | 5 | 19 | 24 / 27 / 22 / 22 / 21 / 26 / 19 / 25 | 3.0 GiB |
 
 64 of 70 possible l-couplers (8 facing pairs skipped: no CZ colour free at both ends, or no ghost room under the caps 27 x 2). About 343 CZs per cycle, so IBM's 10,000-gate budget is about 29 cycles of this field.
+
+### 6.3 `rcs-nighthawk` releases
+
+On 27 Nov 2026 BlueQubit replaced the 61-qubit release with a 78-qubit run on `ibm_phoenix` (commit `33fbdd0`). The script reads both.
+
+| | `b9dd86b` (61 qubits) | `33fbdd0` (78 qubits) |
+|---|---|---|
+| Window, dropped physical qubits | rows 1-8, cols 2-9; 17, 55, 62 | rows 3-11, cols 0-8; 34, 62, 107 |
+| Executions per circuit | 1 | 2 (identical circuits, same qubits) |
+| `counts/patched_K{K}_d{d}.npz` keys | `partition{j}_instance{i}` | `partition{j}_instance{i}_execution{e}` |
+| Bitstring storage | one sorted `uint64` per shot | one row of 10 `uint8` per shot, bit q at byte q // 8, bit q % 8 (little-endian) |
+| Patched depths | 20-40 | 12-40 |
+| Full sampled circuit | `samples/full_d36.npz`, key `shots` | `samples/full_d40.npz`, keys `execution1`, `execution2` |
+| `mirror_survival.json` | `depths` | `depths` (summed over executions) plus `executions` |
+
+How the script handles the difference:
+
+| Part | Handling |
+|---|---|
+| `extract_bits` | reads 1D integer shots and 2D packed rows |
+| `release_shots` | a plain key as is; otherwise concatenates `_execution1`, `_execution2`, ... (the paper sums the executions, and `patch_xeb.json` scores the sum) |
+| `selftest` [6], `hwxeb` | via `release_shots` |
+| `selftest` [7] | ideal samples built as packed rows, so patch qubits 64-77 fit |
+| `selftest` [10] | register of 75 sites up to 75 logical qubits, else the next square (81 at 78 qubits); prints the solver status of both engines |
+
+`selftest` on CPU, PyQrack 2.30.6:
+
+| Check | 61 qubits | 78 qubits |
+|---|---|---|
+| [6] F on the hardware counts, script / release | 0.02555 / 0.02555 | 0.01036 / 0.01036 |
+| [7] ideal samples | F = 0.954 +/- 0.038 | F = 0.946 +/- 0.037 |
+| [8] ACE register | 64 (8 x 8) | 81 (9 x 9) |
+| [10] boundary qubits, joint model / exact engine | 8 / 8, OPTIMAL / OPTIMAL | 29 / 29, FEASIBLE / FEASIBLE (90 s each) |
+| [13] Shor-9 units tiled | 4 | 6 |
+
+`hwxeb` on the 78-qubit release agrees with `patch_xeb.json` to 0.000 sigma (ideal XEB within 1.4e-7). One K = 3 circuit (patches of 26 qubits) peaks at about 5.6 GB of host RAM.
+
+Still sized for the 61-qubit release:
+
+| Part | Behaviour at 78 qubits |
+|---|---|
+| Local engine shots (`shots()` of the exact and ACE engines), `pack_shots` | `uint64`: a full-register run at n > 64 loses qubits 64 and up |
+| Device fit in `run --summarize` (b(N) to N = 61, F(36)) and the `n == 61` device lookups in `danmodel` | fitted to and labelled for N = 61, d36; not valid for the 78-qubit run |
+
+The 61-qubit release stays available: `git -C rcs-nighthawk checkout b9dd86b`.
 
 ## 7. First run
 
