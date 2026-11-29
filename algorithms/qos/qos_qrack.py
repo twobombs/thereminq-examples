@@ -40,6 +40,9 @@ import time
 QRACK_LIB_PATH = "/usr/local/lib/qrack/libqrack_pinvoke.so"
 if os.path.exists(QRACK_LIB_PATH):
     os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
+if "--gpu" in sys.argv:
+    # without it, Qrack's OpenCL engine returns unsynchronised state (out_ket garbage from 8 qubits on pocl)
+    os.environ.setdefault("QRACK_OCL_SYNC", "1")
 
 import numpy as np
 

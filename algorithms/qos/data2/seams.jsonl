@@ -1,0 +1,12 @@
+{"cmd": "seams", "part": "state", "n": 8, "vector": "product", "rank_b": 1, "S_b": -0.0, "rank_bprime": 16, "S_bprime": 1.991049, "max_rank": 16}
+{"cmd": "seams", "part": "state", "n": 8, "vector": "gauss", "rank_b": 16, "S_b": 3.236786, "rank_bprime": 16, "S_bprime": 3.335102, "max_rank": 16}
+{"cmd": "seams", "part": "state", "n": 8, "vector": "basis", "rank_b": 1, "S_b": -0.0, "rank_bprime": 1, "S_bprime": -0.0, "max_rank": 16}
+{"cmd": "seams", "part": "state", "n": 8, "vector": "flat", "rank_b": 16, "S_b": 3.239764, "rank_bprime": 16, "S_bprime": 3.264693, "max_rank": 16}
+{"cmd": "seams", "part": "lssvm", "cut": "R", "max_rank_qsvt": 25, "max_S_qsvt": 2.661146, "final_rank": 8, "final_S": 2.163637, "rank_after_T_row": 24, "S_after_T_row": 2.661146}
+{"cmd": "seams", "part": "lssvm", "cut": "R+h", "max_rank_qsvt": 25, "max_S_qsvt": 2.661146, "final_rank": 8, "final_S": 2.163637, "rank_after_T_row": 24, "S_after_T_row": 2.661146}
+{"cmd": "seams", "part": "lssvm", "cut": "C", "max_rank_qsvt": 9, "max_S_qsvt": 1.762707, "final_rank": 5, "final_S": 0.818176, "rank_after_T_row": 9, "S_after_T_row": 2.159766}
+{"cmd": "seams", "part": "lssvm", "cut": "R+C", "max_rank_qsvt": 16, "max_S_qsvt": 2.997755, "final_rank": 9, "final_S": 2.246861, "rank_after_T_row": 10, "S_after_T_row": 2.997755}
+{"cmd": "seams", "part": "pca", "cut": "R", "max_rank_qsvt": 22, "max_S_qsvt": 2.647539, "final_rank": 8, "final_S": 1.756663, "rank_after_T_row": 21, "S_after_T_row": 2.452345}
+{"cmd": "seams", "part": "pca", "cut": "R+h", "max_rank_qsvt": 22, "max_S_qsvt": 2.647539, "final_rank": 8, "final_S": 1.756663, "rank_after_T_row": 21, "S_after_T_row": 2.452345}
+{"cmd": "seams", "part": "pca", "cut": "C", "max_rank_qsvt": 9, "max_S_qsvt": 1.115335, "final_rank": 5, "final_S": 0.252597, "rank_after_T_row": 9, "S_after_T_row": 2.252867}
+{"cmd": "seams", "part": "pca", "cut": "R+C", "max_rank_qsvt": 16, "max_S_qsvt": 2.613529, "final_rank": 9, "final_S": 1.858181, "rank_after_T_row": 10, "S_after_T_row": 2.603279}
