@@ -1,0 +1,4 @@
+{"cmd": "bv", "n": 10, "M": 1024, "M_over_N": 1.0, "trials": 32, "p_success_mean": 0.187922, "shot_success_rate": 0.03125}
+{"cmd": "bv", "n": 10, "M": 4096, "M_over_N": 4.0, "trials": 32, "p_success_mean": 0.421611, "shot_success_rate": 0.375}
+{"cmd": "bv", "n": 10, "M": 16384, "M_over_N": 16.0, "trials": 32, "p_success_mean": 0.754721, "shot_success_rate": 0.6875}
+{"cmd": "bv", "n": 10, "M": 65536, "M_over_N": 64.0, "trials": 32, "p_success_mean": 0.92747, "shot_success_rate": 0.96875}

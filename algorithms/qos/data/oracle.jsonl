@@ -1,0 +1,15 @@
+{"cmd": "oracle", "n": 8, "N": 256, "M": 1024, "M_over_N": 4.0, "err_expected_unitary": 0.710284, "err_op_realised": 2.0, "err_diamond_realised": 2.0, "infid_plus": 0.567072, "trials": 16}
+{"cmd": "oracle", "n": 8, "N": 256, "M": 4096, "M_over_N": 16.0, "err_expected_unitary": 0.264356, "err_op_realised": 1.799622, "err_diamond_realised": 2.0, "infid_plus": 0.250439, "trials": 16}
+{"cmd": "oracle", "n": 8, "N": 256, "M": 16384, "M_over_N": 64.0, "err_expected_unitary": 0.073925, "err_op_realised": 1.036984, "err_diamond_realised": 1.636319, "infid_plus": 0.070899, "trials": 16}
+{"cmd": "oracle", "n": 8, "N": 256, "M": 65536, "M_over_N": 256.0, "err_expected_unitary": 0.019018, "err_op_realised": 0.547847, "err_diamond_realised": 0.981574, "infid_plus": 0.019402, "trials": 16}
+{"cmd": "oracle", "n": 8, "N": 256, "M": 262144, "M_over_N": 1024.0, "err_expected_unitary": 0.004789, "err_op_realised": 0.275386, "err_diamond_realised": 0.497961, "infid_plus": 0.004677, "trials": 16}
+{"cmd": "oracle", "n": 12, "N": 4096, "M": 16384, "M_over_N": 4.0, "err_expected_unitary": 0.711541, "err_op_realised": 2.0, "err_diamond_realised": 2.0, "infid_plus": 0.579901, "trials": 16}
+{"cmd": "oracle", "n": 12, "N": 4096, "M": 65536, "M_over_N": 16.0, "err_expected_unitary": 0.265178, "err_op_realised": 1.978395, "err_diamond_realised": 2.0, "infid_plus": 0.245924, "trials": 16}
+{"cmd": "oracle", "n": 12, "N": 4096, "M": 262144, "M_over_N": 64.0, "err_expected_unitary": 0.074187, "err_op_realised": 1.299257, "err_diamond_realised": 1.93063, "infid_plus": 0.071973, "trials": 16}
+{"cmd": "oracle", "n": 12, "N": 4096, "M": 1048576, "M_over_N": 256.0, "err_expected_unitary": 0.019087, "err_op_realised": 0.676429, "err_diamond_realised": 1.22029, "infid_plus": 0.018896, "trials": 16}
+{"cmd": "oracle", "n": 12, "N": 4096, "M": 4194304, "M_over_N": 1024.0, "err_expected_unitary": 0.004806, "err_op_realised": 0.363595, "err_diamond_realised": 0.682289, "infid_plus": 0.004797, "trials": 16}
+{"cmd": "oracle", "n": 16, "N": 65536, "M": 262144, "M_over_N": 4.0, "err_expected_unitary": 0.71162, "err_op_realised": 2.0, "err_diamond_realised": 2.0, "infid_plus": 0.579398, "trials": 16}
+{"cmd": "oracle", "n": 16, "N": 65536, "M": 1048576, "M_over_N": 16.0, "err_expected_unitary": 0.26523, "err_op_realised": 2.0, "err_diamond_realised": 2.0, "infid_plus": 0.247167, "trials": 16}
+{"cmd": "oracle", "n": 16, "N": 65536, "M": 4194304, "M_over_N": 64.0, "err_expected_unitary": 0.074203, "err_op_realised": 1.513564, "err_diamond_realised": 1.998646, "infid_plus": 0.072605, "trials": 16}
+{"cmd": "oracle", "n": 16, "N": 65536, "M": 16777216, "M_over_N": 256.0, "err_expected_unitary": 0.019092, "err_op_realised": 0.835222, "err_diamond_realised": 1.451332, "infid_plus": 0.018941, "trials": 16}
+{"cmd": "oracle", "n": 16, "N": 65536, "M": 67108864, "M_over_N": 1024.0, "err_expected_unitary": 0.004807, "err_op_realised": 0.425572, "err_diamond_realised": 0.797753, "infid_plus": 0.004797, "trials": 16}
