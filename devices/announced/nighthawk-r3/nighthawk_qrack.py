@@ -2122,11 +2122,35 @@ def progress_line(st):
 
 # ================================================================== estimators (rcs/estimators.py)
 def extract_bits(shots, qubits):
-    shots = np.asarray(shots, dtype=np.uint64)
+    """Patch index of every shot. Two layouts: a 1D integer array (bit q = logical qubit q, as
+    pack_shots writes it), or the release's 2D uint8 rows (one row per shot, bit q at byte q // 8,
+    bit q % 8, little-endian; numpy.packbits(bits, bitorder="little")), which also holds n > 64."""
+    shots = np.asarray(shots)
+    if shots.ndim == 2:
+        rows = shots.astype(np.uint8, copy=False)
+        out = np.zeros(rows.shape[0], dtype=np.int64)
+        for j, q in enumerate(qubits):
+            out |= ((rows[:, q >> 3] >> (q & 7)) & 1).astype(np.int64) << j
+        return out
+    shots = shots.astype(np.uint64)
     out = np.zeros(shots.shape, dtype=np.int64)
     for j, q in enumerate(qubits):
         out |= ((shots >> np.uint64(q)) & np.uint64(1)).astype(np.int64) << j
     return out
+
+
+def release_shots(npz, key):
+    """Shots of one circuit from a counts .npz. The release stores every circuit once per
+    execution (key_execution1, key_execution2, ...); the paper sums the executions, so they are
+    concatenated here. A file with a plain key (older release, or pack_shots output) is read as is."""
+    if key in npz.files:
+        return npz[key]
+    parts = sorted((k for k in npz.files if k.startswith(key + "_execution")),
+                   key=lambda k: int(k.rsplit("execution", 1)[1]))
+    if not parts:
+        raise KeyError(f"{key}: neither {key} nor {key}_execution* in the counts archive "
+                       f"(has e.g. {', '.join(npz.files[:3])})")
+    return np.concatenate([npz[k] for k in parts])
 
 
 def ideal_xeb(p):
@@ -2233,7 +2257,7 @@ def cmd_hwxeb(a):
                         break
                     probs = cached_patch_probs(a.cache, f"K{K}_d{d}_p{j}_i{i}", patched_cycles(lay, K, d, j, i),
                                                part["patches"], a.cpu)
-                    r = patched_xeb(shots[f"partition{j}_instance{i}"], probs, part["patches"])
+                    r = patched_xeb(release_shots(shots, f"partition{j}_instance{i}"), probs, part["patches"])
                     rr = ref.get((K, d, j, i))
                     if rr:
                         worst_f = max(worst_f, abs(r["fidelity"] - rr["fidelity"]) / max(rr["se"], 1e-12))
@@ -6335,17 +6359,19 @@ def cmd_selftest(a):
     diff = max(abs(x - y) for x, y in zip(mine, theirs))
     report("[5] PyQrack patch ideal XEB vs release (Aer, double)", diff < 1e-3, f"max diff {diff:.1e}")
 
-    shots = np.load(lay.repo / f"data/counts/patched_K{K}_d{d}.npz")[f"partition{j}_instance{i}"]
+    with np.load(lay.repo / f"data/counts/patched_K{K}_d{d}.npz") as z:
+        shots = release_shots(z, f"partition{j}_instance{i}")
     r = patched_xeb(shots, probs, part["patches"])
     report("[6] Eq.(1)-(2) on the hardware counts vs release", abs(r["fidelity"] - rr["fidelity"]) < 0.05 * rr["se"],
            f"{r['fidelity']:.5f} vs {rr['fidelity']:.5f} (se {rr['se']:.1e})")
 
-    samp = np.zeros(4000, dtype=np.uint64)
+    # packed little-endian rows as the release stores them, so registers past 64 qubits fit
+    samp = np.zeros((4000, (lay.n + 7) // 8), dtype=np.uint8)
     g = np.random.default_rng(9)
     for qs, p in zip(part["patches"], probs):
-        x = g.choice(p.size, size=samp.size, p=p)
+        x = g.choice(p.size, size=len(samp), p=p)
         for jj, q in enumerate(qs):
-            samp |= ((x >> jj) & 1).astype(np.uint64) << np.uint64(q)
+            samp[:, q >> 3] |= (((x >> jj) & 1) << (q & 7)).astype(np.uint8)
     r = patched_xeb(samp, probs, part["patches"])
     report("[7] ideal samples score F = 1 within 4 se", abs(1 - r["fidelity"]) < 4 * r["se"],
            f"F = {r['fidelity']:.4f} +/- {r['se']:.4f}")
@@ -6371,22 +6397,25 @@ def cmd_selftest(a):
         same &= [frozenset(tuple(sorted(e)) for e in b) for b, _ in parts] == [p["boundary"] for p in lay.partitions[K]]
     report("[9] --register recipe reproduces the release's inputs and K = 3, 4 partitions", same, "identical" if same else "differs")
     # [10] layoutsearch's joint model, held to the release's own sites, reaches the exact engine's
-    # optimum, and its placement passes the independent check (no coupler between patches)
+    # optimum, and its placement passes the independent check (no coupler between patches).
+    # 75 sites hold the 61-qubit release (b9dd86b); the 78-qubit release (33fbdd0) needs 81 (9 x 9).
     try:
         import ortools  # noqa: F401
         R_, C_, broken, _ = lattice_info(lay.repo)
-        row = layout_row(75, 4, 5, True, {})
-        edges = ace_coupling_edges(row, 75, True, {}, ())
+        width = 75 if lay.n <= 75 else (math.isqrt(lay.n - 1) + 1) ** 2
+        row = layout_row(width, 4, 5, True, {})
+        edges = ace_coupling_edges(row, width, True, {}, ())
         cp = logical_couplers(lay, lay.n)
         res = search_layout(row, edges, lay.n, R=R_, C=C_, broken=broken, region="fixed",
                             fixed={(p // C_, p % C_) for p in lay.l2p}, max_width=32, max_wide=3, time_s=90)
-        site_e, _ = _exact_on_register(row, 75, cp, edges, (), 90, 32, 3)
-        se = placement_stats(row, site_e, cp)
+        site_e, st_e = _exact_on_register(row, width, cp, edges, (), 90, 32, 3)
+        se = placement_stats(row, site_e, cp) if site_e else None
         sj = placement_stats(row, register_from_cells(res["cells"], row, edges, C_)[1], cp) if res and "cells" in res else None
-        good = bool(sj) and sj["cross"] == 0 and sj["seam_used"] == se["seam_used"] == res["seam"]
-        report("[10] layoutsearch joint model vs exact engine, release register on 75 sites (lrc 4 lrr 5, torus)", good,
-               f"{sj['seam_used'] if sj else '-'} / {se['seam_used']} boundary qubits, "
-               f"{sj['replica'] if sj else '-'} / {se['replica']} couplers through a boundary")
+        good = bool(sj) and bool(se) and sj["cross"] == 0 and sj["seam_used"] == se["seam_used"] == res["seam"]
+        report(f"[10] layoutsearch joint model vs exact engine, release register on {width} sites "
+               f"(lrc 4 lrr 5, torus; solver {res.get('status', '-') if res else '-'} / {st_e})", good,
+               f"{sj['seam_used'] if sj else '-'} / {se['seam_used'] if se else '-'} boundary qubits, "
+               f"{sj['replica'] if sj else '-'} / {se['replica'] if se else '-'} couplers through a boundary")
     except ImportError:
         print("[10] OR-Tools not installed: layoutsearch check skipped")
     # [11] --protocol nnqab hamming: each of nn_qab.py's 12 gates undone by qrack_g2_inv, and the
