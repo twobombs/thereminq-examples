@@ -19110,6 +19110,8 @@ Subcommands
   otoc      REQ-VER-01: OTOC decay and late revivals over random untrained Majorana pairs
   selftest  algebra, |I>, H_L|I> = H_R|I>, Model 1 against erepr (I_PT 0.24107 / 0.10021, 3.21 bits), mu = 0,
             Trotter convergence, a deep run against exact e^{-iHt}, OTOC at t = 0
+  fp        the free-probability classical algorithm (arXiv:2611.33128): budget, cumulants, loops, amp, thermal,
+            spiked, toc, otoc, syk (this group's sparse SYK H_L per seed), crossover, selftest; see FP_DOC
 
 Spec thresholds (SG_SPEC): beta J >= 4, eps_U <= 1e-2 (eps / 3 per evolution), N >= 20 n Majoranas per n payload
 qubits, 10,000 two-qubit operations, 10 l-couplers at 99.3 % (r1) or 99.9 % (target), >= 20 disorder seeds, 5 sigma.
@@ -19693,6 +19695,8 @@ def cmd_sg_selftest(a):
 
 def sg_main(argv=None):
     """`nighthawk_qrack.py erepr stargate ...`: the virtual ER-GATE device"""
+    if argv and argv[0] == "fp":                                    # the free-probability algorithm: its own parser
+        return fp_main(argv[1:])
     ap = argparse.ArgumentParser(prog="nighthawk_qrack.py erepr stargate", description=SG_DOC,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -19734,6 +19738,2298 @@ def sg_main(argv=None):
     s.add_argument("--gpu", action="store_true")
     a = ap.parse_args(argv)
     dict(budget=cmd_sg_budget, run=cmd_sg_run, otoc=cmd_sg_otoc, selftest=cmd_sg_selftest)[a.cmd](a)
+
+
+# ==================================================================================================
+# erepr stargate fp: the free-probability classical algorithm (arXiv:2611.33128) on the virtual device
+# ==================================================================================================
+from functools import lru_cache
+
+FP_DOC = """
+nighthawk_qrack.py erepr stargate fp -- the free-probability classical algorithm of Ding, King and Schuster,
+"Classical algorithms for sparse random Hamiltonians via free probability" (arXiv:2611.33128),
+on the virtual ER-GATE device.
+
+Everything the paper offers, as commands (nighthawk_qrack.py erepr stargate fp COMMAND -h):
+
+  budget     Table 1 runtimes, the quantum gate counts it is compared with, the state-vector
+             cost, the error floor and crossover of the small-precision regime, per (n, m, eps, t, beta);
+             --stargate adds the ER-GATE SYK sizes and their theorem conditions
+  cumulants  one sparse Pauli instance: exact moments by Pauli algebra (H^(k/2) in the Pauli basis),
+             free cumulants, their decay against (C k / m)^(k/4), the fitted C; --mc for the
+             Monte Carlo moment estimator
+  loops      loop-free check: shortest products of distinct terms proportional to I, the
+             commutation-matrix rank and the compressed register (about m/2 qubits)
+  amp        spectral amplitude Z(t) = Tr e^{-iHt} by the four-step algorithm (Fock-space walk),
+             per cutoff l; against exact diagonalisation or PyQrack (Hadamard test)
+  thermal    partition function Z(beta), log Z, and <A>_beta for a term A of H (operator-valued
+             free probability over the algebra of A)
+  spiked     H + lambda Q: colour cumulants, the C^2-valued resolvent, density of states
+             (cube-root cusp at lambda = 1), spectral amplitude
+  toc        time-ordered correlator Tr(A(t) A rho_beta), two-point resolvent on a contour
+  otoc       out-of-time-order correlator Tr(A(t) B A(t) B rho_beta), four-point resolvent
+             (virtual device only: the repository keeps OTOC work inside devices/virtual)
+  syk        the ER-GATE side Hamiltonian H_L (the device's sparse SYK instance per seed, or dense q = 4 SYK): q_eff,
+             cumulant decay, the free and the q-Gaussian (double-scaled SYK) predictions
+  crossover  where state-vector simulation overtakes the cumulant expansion (the appendix
+             regime m = 2n, eps = 2^-Omega(n), t = Omega(n)), measured on PyQrack
+  selftest   algebra, moments against dense matrices, the moment-cumulant inversion, every
+             predictor against exact diagonalisation at small n
+
+Records: --out FILE appends JSONL lines with "test" (fp_*) and "when"; nighthawk-stargate-qrack.py (views 35 to 39,
+--stargate FILE) draws them.
+Acceleration: CPU numpy; PyQrack (OpenCL or CPU, never CUDA) for the reference runs.
+"""
+FP_VERSION = "1.0"
+
+
+# ============================================================================================
+# 1. Pauli algebra on packed strings
+# ============================================================================================
+# A Pauli string is stored as bit rows (x, z) of W uint64 words; the operator it names is the
+# Hermitian P(x, z) = i^{|x & z|} X^x Z^z (so Y = iXZ). Products:
+#   P(x1,z1) P(x2,z2) = i^{|x1z1| + |x2z2| - |x3z3| + 2|z1 x2|} P(x1^x2, z1^z2).
+# A PauliSum is (x, z, c): N strings with complex coefficients; Tr is the normalised trace, so
+# tau(P_R P_S) = delta_RS and tau(A B) = sum_R a_R b_R for Hermitian basis strings.
+
+
+def fp_nwords(n):
+    return max(1, (n + 63) // 64)
+
+
+def fp_popc(a):
+    """popcount summed over the last axis of a uint64 array."""
+    return np.bitwise_count(a).sum(axis=-1).astype(np.int64)
+
+
+def _fp_keys(x, z):
+    """one void key per row (x and z words concatenated) for sorting and joining."""
+    xz = np.ascontiguousarray(np.concatenate([x, z], axis=1))
+    return xz.view(np.dtype((np.void, xz.shape[1] * 8))).ravel()
+
+
+class FpPauliSum:
+    __slots__ = ("n", "x", "z", "c")
+
+    def __init__(self, n, x, z, c):
+        self.n = n
+        self.x = np.ascontiguousarray(x, dtype=np.uint64)
+        self.z = np.ascontiguousarray(z, dtype=np.uint64)
+        self.c = np.asarray(c, dtype=np.complex128)
+
+    def __len__(self):
+        return len(self.c)
+
+    @staticmethod
+    def identity(n, coef=1.0):
+        w = fp_nwords(n)
+        return FpPauliSum(n, np.zeros((1, w), np.uint64), np.zeros((1, w), np.uint64), [coef])
+
+    def scaled(self, s):
+        return FpPauliSum(self.n, self.x, self.z, self.c * s)
+
+    def compress(self, tol=1e-15):
+        if len(self.c) == 0:
+            return self
+        k = _fp_keys(self.x, self.z)
+        uk, first, inv = np.unique(k, return_index=True, return_inverse=True)
+        c = np.zeros(len(uk), np.complex128)
+        np.add.at(c, inv.ravel(), self.c)
+        keep = np.abs(c) > tol
+        return FpPauliSum(self.n, self.x[first][keep], self.z[first][keep], c[keep])
+
+    def subset(self, idx):
+        return FpPauliSum(self.n, self.x[idx], self.z[idx], self.c[idx])
+
+    def concat(self, other):
+        return FpPauliSum(self.n, np.concatenate([self.x, other.x]), np.concatenate([self.z, other.z]),
+                        np.concatenate([self.c, other.c]))
+
+
+def fp_pmul(A, B, chunk_rows=4_000_000, tol=1e-15):
+    """A B as a PauliSum, merged."""
+    if len(A) == 0 or len(B) == 0:
+        return FpPauliSum(A.n, np.zeros((0, A.x.shape[1]), np.uint64), np.zeros((0, A.x.shape[1]), np.uint64), [])
+    pa = fp_popc(A.x & A.z)
+    pb = fp_popc(B.x & B.z)
+    out = None
+    step = max(1, chunk_rows // max(1, len(B)))
+    for s in range(0, len(A), step):
+        ax, az, ac, ap = A.x[s:s + step], A.z[s:s + step], A.c[s:s + step], pa[s:s + step]
+        x3 = (ax[:, None, :] ^ B.x[None, :, :]).reshape(-1, A.x.shape[1])
+        z3 = (az[:, None, :] ^ B.z[None, :, :]).reshape(-1, A.x.shape[1])
+        e = (ap[:, None] + pb[None, :]
+             + 2 * fp_popc(az[:, None, :] & B.x[None, :, :])).reshape(-1) - fp_popc(x3 & z3)
+        c3 = (ac[:, None] * B.c[None, :]).reshape(-1) * (1j ** (e % 4))
+        part = FpPauliSum(A.n, x3, z3, c3).compress(tol)
+        out = part if out is None else out.concat(part).compress(tol)
+    return out
+
+
+def fp_pinner(A, B):
+    """tau(A B) for Hermitian-basis sums: sum over equal strings of a_R b_R."""
+    if len(A) == 0 or len(B) == 0:
+        return 0j
+    ka, kb = _fp_keys(A.x, A.z), _fp_keys(B.x, B.z)
+    _, ia, ib = np.intersect1d(ka, kb, assume_unique=True, return_indices=True)
+    return complex(np.sum(A.c[ia] * B.c[ib]))
+
+
+def fp_comm_sign(x1, z1, x2, z2):
+    """+1 where strings commute, -1 where they anticommute (broadcasting over rows)."""
+    s = fp_popc(x1 & z2) + fp_popc(z1 & x2)
+    return 1 - 2 * (s % 2)
+
+
+def fp_pack_bits(bits):
+    """(rows, n) 0/1 array -> (rows, W) uint64, qubit q in word q // 64, bit q % 64."""
+    rows, n = bits.shape
+    w = fp_nwords(n)
+    out = np.zeros((rows, w), np.uint64)
+    for q in range(n):
+        out[:, q // 64] |= bits[:, q].astype(np.uint64) << np.uint64(q % 64)
+    return out
+
+
+def fp_random_paulis(n, m, rng):
+    """m strings uniform on {I, X, Y, Z}^n."""
+    return fp_pack_bits(rng.integers(0, 2, size=(m, n))), fp_pack_bits(rng.integers(0, 2, size=(m, n)))
+
+
+def fp_pauli_from_label(label):
+    """'XIZY' (qubit 0 first) -> (x, z) rows of one string."""
+    n = len(label)
+    w = fp_nwords(n)
+    x = np.zeros((1, w), np.uint64)
+    z = np.zeros((1, w), np.uint64)
+    for q, ch in enumerate(label.upper()):
+        if ch in "XY":
+            x[0, q // 64] |= np.uint64(1 << (q % 64))
+        if ch in "ZY":
+            z[0, q // 64] |= np.uint64(1 << (q % 64))
+    return x, z
+
+
+def fp_pauli_label(x, z, n):
+    out = []
+    for q in range(n):
+        xb = (int(x[q // 64]) >> (q % 64)) & 1
+        zb = (int(z[q // 64]) >> (q % 64)) & 1
+        out.append("IXZY"[xb + 2 * zb])
+    return "".join(out)
+
+
+def fp_single_pauli(n, q, kind):
+    lab = ["I"] * n
+    lab[q] = kind
+    return fp_pauli_from_label("".join(lab))
+
+
+# ============================================================================================
+# 2. Models
+# ============================================================================================
+
+class FpModel:
+    """H = sum_i c_i P_i (Hermitian strings, real c_i), plus metadata."""
+
+    def __init__(self, n, x, z, c, name, meta=None):
+        self.n = n
+        self.x, self.z = x, z
+        self.c = np.asarray(c, dtype=np.float64)
+        self.name = name
+        self.meta = dict(meta or {})
+
+    @property
+    def m(self):
+        return len(self.c)
+
+    def psum(self, idx=None):
+        if idx is None:
+            return FpPauliSum(self.n, self.x, self.z, self.c.astype(np.complex128))
+        return FpPauliSum(self.n, self.x[idx], self.z[idx], self.c[idx].astype(np.complex128))
+
+    def norm2(self):
+        return float(np.sum(self.c ** 2))
+
+    def without(self, i):
+        keep = np.arange(self.m) != i
+        return FpModel(self.n, self.x[keep], self.z[keep], self.c[keep], self.name + f"-without{i}", self.meta)
+
+
+def fp_sparse_pauli_model(n, m, seed, distinct=True):
+    """Chen et al.: H = m^{-1/2} sum_i J_i P_i, P_i uniform on {I,X,Y,Z}^n, J_i = +-1."""
+    rng = np.random.default_rng(seed)
+    x, z = fp_random_paulis(n, m, rng)
+    if distinct:
+        for _ in range(100):
+            k = _fp_keys(x, z)
+            _, first = np.unique(k, return_index=True)
+            ident = (fp_popc(x) + fp_popc(z)) == 0
+            bad = np.setdiff1d(np.arange(m), first)
+            bad = np.union1d(bad, np.nonzero(ident)[0])
+            if len(bad) == 0:
+                break
+            xr, zr = fp_random_paulis(n, len(bad), rng)
+            x[bad], z[bad] = xr, zr
+    J = rng.choice([-1.0, 1.0], size=m)
+    return FpModel(n, x, z, J / math.sqrt(m), "sparse_pauli", {"n": n, "m": m, "seed": seed})
+
+
+# --- SYK on the ER-GATE side register (Jordan-Wigner) --------------------------------------
+# psi_{2j} = Z_0...Z_{j-1} X_j / sqrt2, psi_{2j+1} = Z_0...Z_{j-1} Y_j / sqrt2 on N/2 qubits,
+# {psi_a, psi_b} = delta_ab. The split encoding of erepr / stargate is unitarily equivalent on one
+# side, so every spectral quantity here equals the device's H_L.
+
+def fp_majorana(N, a):
+    n = N // 2
+    j, kind = divmod(a, 2)
+    lab = ["Z"] * j + ["X" if kind == 0 else "Y"] + ["I"] * (n - j - 1)
+    x, z = fp_pauli_from_label("".join(lab))
+    return FpPauliSum(n, x, z, [1 / math.sqrt(2)])
+
+
+def fp_syk_model(N, k, seed, J=1.0, dense=False):
+    """q = 4 SYK on N Majoranas, one side of the device. Sparse: H_L of `erepr stargate --model syk` itself
+    (sg_sparse_syk and SgSplit's L strings, so a seed here is the same instance as in `run` and `otoc`). Dense:
+    all C(N, 4) terms with <J^2> = 3! J^2 / N^3."""
+    if N % 2 or N < 6:
+        raise ValueError("N must be even and >= 6")
+    n = N // 2
+    if not dense:
+        terms = sg_sparse_syk(N, k, seed, J)
+        pss = SgSplit(N).H("L", terms)
+        xs, zs, cs = [], [], []
+        for p in pss:
+            lab = ["I"] * n
+            for q, b in p.ops.items():
+                lab[q] = b
+            x, z = fp_pauli_from_label("".join(lab))
+            xs.append(x[0])
+            zs.append(z[0])
+            cs.append(p.c.real)
+        return FpModel(n, np.array(xs), np.array(zs), np.array(cs), "syk_sparse",
+                       {"N": N, "k": k, "seed": seed, "J": J, "dense": False, "terms": len(pss),
+                        "source": "sg_sparse_syk + SgSplit L"})
+    rng = np.random.default_rng(seed)
+    var = 6.0 * J * J / N ** 3
+    edges = list(itertools.combinations(range(N), 4))
+    psis = [fp_majorana(N, a) for a in range(N)]
+    xs, zs, cs = [], [], []
+    for e in edges:
+        p = fp_pmul(fp_pmul(psis[e[0]], psis[e[1]]), fp_pmul(psis[e[2]], psis[e[3]]))
+        coef = p.c[0]
+        if abs(coef.imag) > 1e-12:
+            raise RuntimeError("non-Hermitian Majorana product")
+        xs.append(p.x[0])
+        zs.append(p.z[0])
+        cs.append(coef.real * rng.normal(0.0, math.sqrt(var)))
+    return FpModel(n, np.array(xs), np.array(zs), np.array(cs), "syk_dense",
+                   {"N": N, "k": k, "seed": seed, "J": J, "dense": True, "terms": len(edges)})
+
+
+# ============================================================================================
+# 3. Exact references: dense diagonalisation
+# ============================================================================================
+
+FP_DENSE_MAX_N = 12
+
+
+def _fp_pauli_action(n, x, z):
+    """rows, phases with P|b> = phase_b |rows_b> for one Hermitian string."""
+    dim = 1 << n
+    b = np.arange(dim, dtype=np.uint64)
+    xm = np.uint64(int(np.atleast_1d(x)[0]) & (dim - 1))
+    zm = np.uint64(int(np.atleast_1d(z)[0]) & (dim - 1))
+    rows = (b ^ xm).astype(np.int64)
+    par = np.bitwise_count(b & zm).astype(np.int64) & 1
+    ph = (1j ** (bin(int(xm & zm)).count("1") % 4)) * (1 - 2 * par)
+    return rows, b.astype(np.int64), ph
+
+
+def fp_dense_pauli(n, x, z):
+    """2^n x 2^n matrix of one Hermitian string (qubit q = bit q of the basis index)."""
+    rows, cols, ph = _fp_pauli_action(n, x, z)
+    M = np.zeros((1 << n, 1 << n), np.complex128)
+    M[rows, cols] = ph
+    return M
+
+
+def fp_sparse_model(model, extra=()):
+    """scipy sparse H (+ extra (coef, x, z) terms)."""
+    from scipy.sparse import coo_matrix
+    dim = 1 << model.n
+    R, C, V = [], [], []
+    terms = [(model.c[i], model.x[i], model.z[i]) for i in range(model.m)] + list(extra)
+    for coef, x, z in terms:
+        rows, cols, ph = _fp_pauli_action(model.n, x, z)
+        R.append(rows); C.append(cols); V.append(coef * ph)
+    return coo_matrix((np.concatenate(V), (np.concatenate(R), np.concatenate(C))), shape=(dim, dim)).tocsr()
+
+
+def fp_dense_model(model, extra=()):
+    if model.n > FP_DENSE_MAX_N:
+        raise ValueError(f"dense reference limited to n <= {FP_DENSE_MAX_N} qubits")
+    return fp_sparse_model(model, extra).toarray()
+
+
+class FpExactRef:
+    """eigendecomposition of H (+ optional spike), observables by the eigenbasis."""
+
+    def __init__(self, model, spike=None, lam=0.0):
+        extra = [(lam, spike[0][0], spike[1][0])] if (spike is not None and lam != 0.0) else []
+        H = fp_dense_model(model, extra)
+        self.w, self.V = np.linalg.eigh(H)
+        self.dim = len(self.w)
+        self.n = model.n
+
+    def amp(self, ts):
+        return np.array([np.mean(np.exp(-1j * self.w * t)) for t in np.atleast_1d(ts)])
+
+    def Z(self, betas):
+        return np.array([np.mean(np.exp(-b * self.w)) for b in np.atleast_1d(betas)])
+
+    def op(self, x, z):
+        P = fp_dense_pauli(self.n, x[0], z[0])
+        return self.V.conj().T @ P @ self.V
+
+    def thermal(self, betas, x, z):
+        Ad = np.real(np.diag(self.op(x, z)))
+        out = []
+        for b in np.atleast_1d(betas):
+            wgt = np.exp(-b * (self.w - self.w.min()))
+            out.append(float(np.sum(wgt * Ad) / np.sum(wgt)))
+        return np.array(out)
+
+    def toc(self, ts, beta, xa, za):
+        A = self.op(xa, za)
+        wgt = np.exp(-beta * (self.w - self.w.min()))
+        Zb = np.sum(wgt)
+        out = []
+        for t in np.atleast_1d(ts):
+            u = np.exp(1j * self.w * t)
+            At = (u[:, None] * A) * u.conj()[None, :]
+            out.append(np.sum(np.diag(At @ A) * wgt) / Zb)
+        return np.array(out)
+
+    def otoc(self, ts, beta, xa, za, xb, zb):
+        A = self.op(xa, za)
+        B = self.op(xb, zb)
+        wgt = np.exp(-beta * (self.w - self.w.min()))
+        Zb = np.sum(wgt)
+        out = []
+        for t in np.atleast_1d(ts):
+            u = np.exp(1j * self.w * t)
+            At = (u[:, None] * A) * u.conj()[None, :]
+            M = At @ B
+            out.append(np.sum(np.diag(M @ M) * wgt) / Zb)
+        return np.array(out)
+
+
+# ============================================================================================
+# 4. Moments and free cumulants
+# ============================================================================================
+
+def fp_moments_exact(model, lmax):
+    """tau(H^k), k = 0..lmax: H^(k/2) in the Pauli basis, tau(H^k) = sum_R |c_R|^2 (even k);
+    odd k from tau(H^((k-1)/2) H^((k+1)/2)). Returns moments and the term counts of H^(k/2)."""
+    H = model.psum()
+    mom = np.zeros(lmax + 1)
+    mom[0] = 1.0
+    sizes = {0: 1}
+    powers = {0: FpPauliSum.identity(model.n)}
+    for j in range(1, (lmax + 1) // 2 + 1):
+        powers[j] = fp_pmul(powers[j - 1], H)
+        sizes[j] = len(powers[j])
+    for k in range(1, lmax + 1):
+        a, b = k // 2, k - k // 2
+        mom[k] = fp_pinner(powers[a], powers[b]).real
+    return mom, sizes
+
+
+def fp_moments_mc(model, lmax, samples, rng):
+    """Monte Carlo estimate of tau(H^k): random index tuples, tau of the product is 0 or a phase.
+    Unbiased; standard error printed with the estimate (the paper's sampling remark)."""
+    m = model.m
+    mom = np.zeros(lmax + 1)
+    err = np.zeros(lmax + 1)
+    mom[0] = 1.0
+    pc_self = fp_popc(model.x & model.z)
+    for k in range(2, lmax + 1, 2):
+        idx = rng.integers(0, m, size=(samples, k))
+        x = np.zeros((samples, model.x.shape[1]), np.uint64)
+        z = np.zeros_like(x)
+        e = np.zeros(samples, np.int64)
+        coef = np.ones(samples)
+        for s in range(k):
+            xi, zi = model.x[idx[:, s]], model.z[idx[:, s]]
+            e += pc_self[idx[:, s]] + 2 * fp_popc(z & xi)
+            x ^= xi
+            z ^= zi
+            coef *= model.c[idx[:, s]]
+        e -= fp_popc(x & z)
+        ident = (fp_popc(x) + fp_popc(z)) == 0
+        val = np.where(ident, np.real(1j ** (e % 4)) * coef, 0.0) * m ** k
+        mom[k] = val.mean()
+        err[k] = val.std(ddof=1) / math.sqrt(samples)
+    return mom, err
+
+
+# --- non-crossing partitions ----------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def fp_nc_partitions(n):
+    """all non-crossing partitions of range(n) as tuples of blocks (tuples)."""
+    if n == 0:
+        return ((),)
+    out = []
+    # the block containing 0: 0 = b0 < b1 < ... ; gaps between are independent NC partitions
+    for size in range(1, n + 1):
+        for rest in itertools.combinations(range(1, n), size - 1):
+            block = (0,) + rest
+            gaps = []
+            ends = list(block) + [n]
+            for a, b in zip(ends[:-1], ends[1:]):
+                gaps.append(list(range(a + 1, b)))
+            subs = [fp_nc_partitions(len(g)) for g in gaps]
+            for combo in itertools.product(*subs):
+                parts = [block]
+                for g, p in zip(gaps, combo):
+                    for blk in p:
+                        parts.append(tuple(g[i] for i in blk))
+                out.append(tuple(sorted(parts)))
+    return tuple(out)
+
+
+@lru_cache(maxsize=None)
+def fp_nc_even_partitions(n):
+    """non-crossing partitions with every block of even size, without the one-block partition."""
+    return tuple(p for p in fp_nc_partitions(n) if all(len(b) % 2 == 0 for b in p) and len(p) > 1)
+
+
+def fp_free_cumulants(mom):
+    """free cumulants kappa_k from moments (odd ones from odd moments), by the recursion
+    m_n = sum_{s=1}^{n} kappa_s sum_{i_1+..+i_s = n-s} m_{i_1}...m_{i_s}."""
+    L = len(mom) - 1
+    kap = np.zeros(L + 1)
+    # P[s][j] = coefficient of x^j in M(x)^s, M(x) = sum m_i x^i
+    for nn in range(1, L + 1):
+        acc = 0.0
+        for s in range(1, nn):
+            acc += kap[s] * _fp_power_coeff(mom, s, nn - s)
+        kap[nn] = mom[nn] - acc
+    return kap
+
+
+def _fp_power_coeff(mom, s, j):
+    """coefficient of x^j in (sum_i mom[i] x^i)^s."""
+    poly = np.zeros(j + 1)
+    poly[0] = 1.0
+    base = np.array(mom[:j + 1], dtype=float)
+    for _ in range(s):
+        poly = np.convolve(poly, base)[:j + 1]
+    return poly[j]
+
+
+def fp_moments_from_cumulants(kap, L):
+    """moments 0..L from free cumulants kap (beyond len(kap)-1 taken as zero)."""
+    mom = np.zeros(L + 1)
+    mom[0] = 1.0
+    kk = np.zeros(L + 1)
+    kk[:min(len(kap), L + 1)] = kap[:min(len(kap), L + 1)]
+    for nn in range(1, L + 1):
+        acc = 0.0
+        for s in range(1, nn + 1):
+            if kk[s] != 0.0:
+                acc += kk[s] * _fp_power_coeff(mom, s, nn - s)
+        mom[nn] = acc
+    return mom
+
+
+def fp_fit_C(kap, m, kmin=4):
+    """C in |kappa_k| ~ (C k / m)^(k/4) from the measured even cumulants k >= kmin."""
+    cs = []
+    for k in range(kmin, len(kap), 2):
+        if abs(kap[k]) > 0:
+            cs.append((abs(kap[k]) ** (4.0 / k)) * m / k)
+    return float(np.exp(np.mean(np.log(cs)))) if cs else float("nan")
+
+
+# ============================================================================================
+# 5. Step 3 + 4: the Fock-space walk (paper section 3.3)
+# ============================================================================================
+# H_eff = a^dag + sum_{k>=2} kappa_k a^{k-1} on |0>, |1>, ...: <0|H_eff^k|0> = tau(H^k) for the
+# kept cumulants, so Tr e^{-iHt} = <0| e^{-iH_eff t} |0>. Truncating kappa_k beyond l is the
+# algorithm; the Fock dimension sets the Taylor order L ~ 2 * dim.
+
+def fp_fock_heff(kap, ell, dim):
+    Hm = np.zeros((dim, dim), np.complex128)
+    for j in range(dim - 1):
+        Hm[j + 1, j] = 1.0                       # a^dag
+    for k in range(1, ell + 1):
+        if k < len(kap) and kap[k] != 0.0:
+            for j in range(k - 1, dim):
+                Hm[j - (k - 1), j] += kap[k]     # kappa_k a^{k-1}
+    return Hm
+
+
+def fp_fock_dim_for(t_max, beta_max=0.0):
+    return int(math.ceil(1.5 * math.e * max(t_max, beta_max, 1.0))) + 40
+
+
+def fp_fock_amp(kap, ell, ts, dim=None):
+    """<0| e^{-i H_eff t} |0>; a uniform grid from 0 is stepped with one propagator."""
+    from scipy.linalg import expm
+    ts = np.atleast_1d(ts).astype(float)
+    dim = dim or fp_fock_dim_for(ts.max())
+    Hm = fp_fock_heff(kap, ell, dim)
+    if len(ts) > 2 and ts[0] == 0 and np.allclose(np.diff(ts), ts[1] - ts[0]):
+        U = expm(-1j * (ts[1] - ts[0]) * Hm)
+        v = np.zeros(dim, np.complex128)
+        v[0] = 1.0
+        out = [1.0 + 0j]
+        for _ in range(len(ts) - 1):
+            v = U @ v
+            out.append(v[0])
+        return np.array(out)
+    return np.array([expm(-1j * t * Hm)[0, 0] for t in ts])
+
+
+def fp_fock_Z(kap, ell, betas, dim=None):
+    from scipy.linalg import expm
+    betas = np.atleast_1d(betas).astype(float)
+    dim = dim or fp_fock_dim_for(0, betas.max())
+    Hm = fp_fock_heff(kap, ell, dim).real
+    return np.array([expm(-b * Hm)[0, 0] for b in betas])
+
+
+def fp_semicircle_amp(ts, var=1.0):
+    from scipy.special import j1
+    ts = np.atleast_1d(ts).astype(float)
+    r = 2 * math.sqrt(var)
+    out = np.ones_like(ts)
+    nz = ts != 0
+    out[nz] = 2 * j1(r * ts[nz]) / (r * ts[nz])
+    return out
+
+
+# ============================================================================================
+# 6. Operator-valued free probability over the algebra of fixed Paulis (paper section 3.4)
+# ============================================================================================
+# The spike Q, a thermal observable A, or the correlator operators A, B generate a small
+# Pauli algebra B (dimension 2^s, s <= 2). Every term of H commutes or anticommutes with each of
+# them; its signature h (bit j set when it anticommutes with S_j) is its "colour". With
+# H_g = sum over terms of colour g and sigma_h(b) = P b P for any term P of colour h:
+#
+#   E_B[H b_1 H b_2 ... b_{k-1} H] = sum_words tau(H_g1 ... H_gk) prod_s sigma_{h_s}(b_s),
+#   h_s = g_1 ^ ... ^ g_s,
+#
+# (loop-free: no word of H is proportional to an element of B). The B-valued cumulants are the
+# same sums with the joint free cumulants of the colour pieces (H_g) in place of tau: these are the
+# colour cumulants. Truncating them beyond order l and solving the B-valued resolvent equation
+#
+#   G(b) = (b - R(G(b)))^{-1},   R(g) = sum_k kappa^B_k(g, ..., g),
+#
+# resums every placement of the spike. Its fully matricial extension (upper-bidiagonal b in
+# M_p(B)) gives E_B[(z1-H)^{-1} b_1 (z2-H)^{-1} ... (zp-H)^{-1}], from which TOCs (p = 2) and
+# OTOCs (p = 4) follow by contour integrals.
+
+class FpBAlg:
+    """the algebra generated by fixed Paulis S (list of (x, z) single rows) and its coordinates."""
+
+    def __init__(self, n, S):
+        self.n = n
+        self.S = list(S)
+        s = len(self.S)
+        if s > 2:
+            raise ValueError("at most two fixed Paulis (spike / A / B)")
+        self.s = s
+        self.nB = 1 << s
+        self.d = 1 << s
+        if s == 0:
+            gens = []
+            D = 1
+        elif s == 1:
+            gens = [np.diag([1.0 + 0j, -1.0])]
+            D = 2
+        else:
+            (xa, za), (xb, zb) = self.S
+            anti = np.atleast_1d(fp_comm_sign(np.atleast_2d(xa), np.atleast_2d(za), np.atleast_2d(xb), np.atleast_2d(zb)))[0] < 0
+            Zm = np.diag([1.0 + 0j, -1.0])
+            Xm = np.array([[0, 1], [1, 0]], np.complex128)
+            if anti:
+                gens, D = [Zm, Xm], 2
+            else:
+                gens, D = [np.kron(Zm, np.eye(2)), np.kron(np.eye(2), Zm)], 4
+            self.anti = bool(anti)
+        self.D = D
+        self.gens = gens
+        E = []
+        for mu in range(self.nB):
+            M = np.eye(D, dtype=np.complex128)
+            for j in range(s):
+                if (mu >> j) & 1:
+                    M = M @ gens[j]
+            E.append(M)
+        self.E = np.array(E)                                   # (nB, D, D)
+        self.Ed = np.conj(np.transpose(self.E, (0, 2, 1)))
+        # E_mu E_nu = phase[mu, nu] E_{mu ^ nu}
+        self.phase = np.zeros((self.nB, self.nB), np.complex128)
+        for mu in range(self.nB):
+            for nu in range(self.nB):
+                P = self.E[mu] @ self.E[nu]
+                self.phase[mu, nu] = np.trace(self.Ed[mu ^ nu] @ P) / D
+        self.eps = np.array([[(-1) ** bin(h & mu).count("1") for mu in range(self.nB)]
+                             for h in range(self.d)], dtype=float)
+        self.one = np.zeros(self.nB, np.complex128)
+        self.one[0] = 1.0
+        idx = np.arange(self.nB)
+        self._xo = idx[:, None] ^ idx[None, :]                 # [out, mu] -> mu ^ out
+
+    def gen(self, j):
+        v = np.zeros(self.nB, np.complex128)
+        v[1 << j] = 1.0
+        return v
+
+    def colour(self, model):
+        """signature of every term of the model against S."""
+        h = np.zeros(model.m, np.int64)
+        for j, (xs, zs) in enumerate(self.S):
+            anti = fp_comm_sign(model.x, model.z, xs[None, :] if xs.ndim == 1 else xs,
+                             zs[None, :] if zs.ndim == 1 else zs) < 0
+            h |= anti.astype(np.int64) << j
+        return h
+
+    # --- coordinates <-> matrices, products ---------------------------------------------------
+    def to_mat(self, x):
+        return np.einsum("...m,mij->...ij", x, self.E)
+
+    def from_mat(self, M):
+        return np.einsum("mji,...ij->...m", self.Ed, M) / self.D
+
+    def mul(self, x, y):
+        # out_o = sum_mu phase[mu, mu^o] x_mu y_{mu^o}
+        ph = self.phase[np.arange(self.nB)[None, :], self._xo]   # [o, mu]
+        return np.einsum("om,...m,...om->...o", ph, x, y[..., self._xo])
+
+    def inv(self, x):
+        return self.from_mat(np.linalg.inv(self.to_mat(x)))
+
+    def lmat(self, x):
+        """matrix of y -> x y: [o, nu] = phase[o^nu, nu] x_{o^nu}."""
+        idx = np.arange(self.nB)
+        mu = idx[:, None] ^ idx[None, :]                      # [o, nu]
+        return self.phase[mu, idx[None, :]] * x[..., mu]
+
+    def rmat(self, y):
+        """matrix of x -> x y: [o, mu] = phase[mu, mu^o] y_{mu^o}."""
+        idx = np.arange(self.nB)
+        nu = idx[:, None] ^ idx[None, :]                      # [o, mu] -> mu ^ o
+        return self.phase[idx[None, :], nu] * y[..., nu]
+
+    def tau(self, x):
+        return x[..., 0]
+
+
+def fp_colour_moments(model, alg, lmax, verbose=False):
+    """tau(H_g1 ... H_gk) for every colour word of even length k <= lmax with every colour an even
+    number of times (the others vanish loop-free). Half-words H_g1..H_gh in the Pauli basis, then
+    tau(U V) = sum_R u_R v_R."""
+    h_of = alg.colour(model)
+    d = alg.d
+    pieces = [model.psum(np.nonzero(h_of == g)[0]) for g in range(d)]
+    half = {(): FpPauliSum.identity(model.n)}
+    levels = {0: [()]}
+    for hl in range(1, lmax // 2 + 1):
+        levels[hl] = []
+        for w in levels[hl - 1]:
+            for g in range(d):
+                half[w + (g,)] = fp_pmul(half[w], pieces[g])
+                levels[hl].append(w + (g,))
+    mom = {(): 1.0}
+    for k in range(2, lmax + 1, 2):
+        hl = k // 2
+        for u in levels[hl]:
+            for v in levels[hl]:
+                w = u + v
+                if any(w.count(g) % 2 for g in range(d)):
+                    continue
+                mom[w] = fp_pinner(half[u], half[v]).real
+    if verbose:
+        print(f"# colour moments: {len(mom) - 1} words, colours {np.bincount(h_of, minlength=d).tolist()}")
+    return mom, np.bincount(h_of, minlength=d)
+
+
+def fp_joint_free_cumulants(mom, lmax):
+    """kappa(w) for colour words from moments: kappa(w) = M(w) - sum over the other even
+    non-crossing partitions of the products of block cumulants."""
+    kap = {}
+
+    def get(w):
+        if len(w) == 0:
+            return 1.0
+        if len(w) % 2:
+            return 0.0
+        if w in kap:
+            return kap[w]
+        val = mom.get(w, 0.0)
+        for p in fp_nc_even_partitions(len(w)):
+            prod = 1.0
+            for blk in p:
+                sub = tuple(w[i] for i in blk)
+                c = get(sub)
+                if c == 0.0:
+                    prod = 0.0
+                    break
+                prod *= c
+            val -= prod
+        kap[w] = val
+        return val
+
+    for w in mom:
+        if 0 < len(w) <= lmax:
+            get(w)
+    return kap
+
+
+class FpRTransform:
+    """R(g) = sum_k kappa^B_k(g, ..., g) as coordinate tensors T_k[mu_1..mu_{k-1}, out]."""
+
+    def __init__(self, alg, kap, ell):
+        self.alg = alg
+        self.ell = ell
+        nB, d = alg.nB, alg.d
+        self.T = {}
+        for k in range(2, ell + 1, 2):
+            Kh = np.zeros((d,) * (k - 1))
+            for w, val in kap.items():
+                if len(w) != k or val == 0.0:
+                    continue
+                hs, acc = [], 0
+                for g in w[:-1]:
+                    acc ^= g
+                    hs.append(acc)
+                if (acc ^ w[-1]) != 0:
+                    continue
+                Kh[tuple(hs)] += val
+            # sign transform per slot: sum_h Kh[..h..] eps[h, mu]
+            Ts = Kh
+            for ax in range(k - 1):
+                Ts = np.moveaxis(np.tensordot(Ts, alg.eps, axes=([ax], [0])), -1, ax)
+            T = np.zeros((nB,) * (k - 1) + (nB,), np.complex128)
+            for mus in itertools.product(range(nB), repeat=k - 1):
+                ph, out = 1.0 + 0j, 0
+                for mu in mus:
+                    ph *= alg.phase[out, mu]
+                    out ^= mu
+                T[mus + (out,)] += Ts[mus] * ph
+            self.T[k] = T
+
+    def kappa2(self):
+        return float(np.real(self.T[2][0, 0])) if 2 in self.T else 0.0
+
+    def eval(self, args_per_slot):
+        """sum over k of T_k contracted with slot arguments: args_per_slot(k) -> list of k-1 arrays."""
+        out = None
+        for k, T in self.T.items():
+            r = fp_contract(T, args_per_slot(k))
+            out = r if out is None else out + r
+        return out
+
+    def R(self, g):
+        return self.eval(lambda k: [g] * (k - 1))
+
+    def dR(self, g):
+        """Jacobian matrix [out, in] of R at g."""
+        out = None
+        for k, T in self.T.items():
+            for q in range(k - 1):
+                r = fp_contract_free(T, [g] * (k - 1), q)
+                out = r if out is None else out + r
+        return out
+
+    def lin(self, gl, gr):
+        """[out, in] of X -> sum_k sum_q T_k(gl, .., gl, X at q, gr, .., gr)."""
+        out = None
+        for k, T in self.T.items():
+            for q in range(k - 1):
+                args = [gl] * q + [None] + [gr] * (k - 2 - q)
+                r = fp_contract_free(T, args, q)
+                out = r if out is None else out + r
+        return out
+
+
+def _fp_chain(cur, nb_lead, args, nB):
+    """cur: lead batch dims (nb_lead) + (flat,), flat = nB * rest; contract args in order."""
+    for a in args:
+        lead = cur.shape[:nb_lead]
+        r = cur.reshape(lead + (nB, -1))
+        cur = np.einsum("...a,...ar->...r", a, r)
+    return cur
+
+
+def fp_contract(T, args):
+    """T[mu_1..mu_r, out] contracted with args[s][..., mu_s] (broadcast batch) -> [..., out]."""
+    nB = T.shape[-1]
+    if not args:
+        return T
+    nbat = max(a.ndim - 1 for a in args)
+    args = [a.reshape((1,) * (nbat - a.ndim + 1) + a.shape) for a in args]
+    cur = T.reshape((1,) * nbat + (-1,))
+    return _fp_chain(cur, nbat, args, nB)
+
+
+def fp_contract_free(T, args, q):
+    """the slot q left open: [..., out, in]."""
+    nB = T.shape[-1]
+    Tq = np.moveaxis(T, q, -2)                       # (.., in, out)
+    others = [a for i, a in enumerate(args) if i != q]
+    if not others:
+        return np.swapaxes(Tq, -1, -2)
+    nbat = max(a.ndim - 1 for a in others)
+    others = [a.reshape((1,) * (nbat - a.ndim + 1) + a.shape) for a in others]
+    cur = Tq.reshape((1,) * nbat + (-1,))
+    cur = _fp_chain(cur, nbat, others, nB)
+    cur = cur.reshape(cur.shape[:nbat] + (nB, nB))
+    return np.swapaxes(cur, -1, -2)
+
+
+# --- the resolvent solver -----------------------------------------------------------------------
+
+class FpFreeEngine:
+    """colour cumulants of one instance and the B-valued resolvent built from them."""
+
+    def __init__(self, model, S=(), lam=0.0, ell=6, verbose=False):
+        self.model = model
+        self.alg = FpBAlg(model.n, S)
+        self.ell = ell
+        self.lam = float(lam)
+        t0 = time.time()
+        self.mom, self.counts = fp_colour_moments(model, self.alg, ell, verbose)
+        self.kap = fp_joint_free_cumulants(self.mom, ell)
+        self.Rt = FpRTransform(self.alg, self.kap, ell)
+        self.seconds_cumulants = time.time() - t0
+        self.spike = self.alg.gen(0) if (self.alg.s > 0 and self.lam != 0.0) else np.zeros(self.alg.nB, np.complex128)
+        k2 = self.Rt.kappa2()
+        self.k2 = k2 if k2 > 0 else 1.0
+
+    def kappa_univariate(self):
+        """the ordinary free cumulants of H: kappa_k summed over colour words."""
+        out = np.zeros(self.ell + 1)
+        for w, v in self.kap.items():
+            if 0 < len(w) <= self.ell:
+                out[len(w)] += v
+        return out
+
+    def edge(self):
+        """bound on the spectral radius of the approximate model: 2 sqrt(kappa_2) (5 % for the
+        higher cumulants) plus |lambda| for a spike (norm of a sum)."""
+        return 2.0 * math.sqrt(self.k2) * 1.05 + abs(self.lam)
+
+    def zc(self, z):
+        z = np.asarray(z, np.complex128)
+        return z[..., None] * self.alg.one - self.lam * self.spike
+
+    def newton(self, z, g, iters=30, tol=1e-13):
+        alg, Rt = self.alg, self.Rt
+        I = np.eye(alg.nB)
+        Zc = self.zc(z)
+        for _ in range(iters):
+            G = alg.inv(Zc - Rt.R(g))
+            F = g - G
+            if np.max(np.abs(F)) < tol:
+                break
+            J = I - np.einsum("...ab,...bc,...cd->...ad", alg.lmat(G), alg.rmat(G), Rt.dR(g))
+            g = g - np.linalg.solve(J, F[..., None])[..., 0]
+        return g
+
+    def solve(self, z, steps=48, top=4.0):
+        """G(z) on the physical branch: continuation in Im z from top * sign down to Im z."""
+        z = np.asarray(z, np.complex128)
+        im = z.imag.copy()
+        sgn = np.where(im >= 0, 1.0, -1.0)
+        target = np.maximum(np.abs(im), 1e-12)
+        g = None
+        for s in range(steps + 1):
+            frac = s / steps
+            eta = np.exp((1 - frac) * np.log(top + target) + frac * np.log(target))
+            zz = z.real + 1j * sgn * eta
+            if g is None:
+                g = (1.0 / zz)[..., None] * self.alg.one
+                for _ in range(50):
+                    g = self.alg.inv(self.zc(zz) - self.Rt.R(g))
+            g = self.newton(zz, g, iters=8 if s < steps else 40)
+        return g
+
+    # --- one-point observables on the real axis --------------------------------------------------
+    def density(self, E, b=None, eta=1e-9):
+        """rho_b(E) = -Im tau(b G(E + i0)) / pi; b = coordinates of an element of B (default 1)."""
+        g = self.solve(np.asarray(E) + 1j * eta)
+        if b is None:
+            val = self.alg.tau(g)
+        else:
+            val = self.alg.tau(self.alg.mul(b, g))
+        return -val.imag / math.pi
+
+    def grid(self, NE=6001, pad=0.2):
+        e = self.edge() + pad
+        return np.linspace(-e, e, NE)
+
+    def amp_density(self, ts, NE=6001):
+        E = self.grid(NE)
+        rho = np.clip(self.density(E), 0.0, None)
+        dE = E[1] - E[0]
+        rho = rho / (np.sum(rho) * dE)
+        return np.array([np.sum(rho * np.exp(-1j * E * t)) * dE for t in np.atleast_1d(ts)]), E, rho
+
+    # --- contour integrals -------------------------------------------------------------------------
+    def contour(self, growth_fn, target=1e-12, gmax=14.0):
+        """ellipse with foci +-c around the spectrum. The trapezoid error is about
+        e^{growth} rho^{-N} and the round-off about 1e-16 e^{growth}, with growth = log max |prod f|
+        on the ellipse (growth_fn(a, b), a and b the semi-axes): rho is the one with the fewest nodes
+        among those with growth <= gmax (round-off <= 1e-16 e^{gmax})."""
+        c = self.edge() * 1.04
+        best = None
+        fallback = None
+        for rho in np.linspace(1.02, 2.5, 150):
+            a = c * (rho + 1 / rho) / 2
+            b = c * (rho - 1 / rho) / 2
+            gr = growth_fn(a, b)
+            N = int(math.ceil((gr - math.log(target)) / math.log(rho)))
+            if fallback is None:
+                fallback = (N, rho, gr)
+            if gr <= gmax and (best is None or N < best[0]):
+                best = (N, rho, gr)
+        if best is None:
+            best = fallback
+            print(f"# contour: growth e^{best[2]:.1f} exceeds e^{gmax:g} even at rho = {best[1]:.2f}; "
+                  f"expect round-off near {1e-16 * math.exp(best[2]):.1e}")
+        N, rho, gr = best
+        N = max(N, 32)
+        th = 2 * math.pi * (np.arange(N) + 0.5) / N
+        z = c * (rho * np.exp(1j * th) + np.exp(-1j * th) / rho) / 2
+        dz = 1j * c * (rho * np.exp(1j * th) - np.exp(-1j * th) / rho) / 2
+        w = dz / (1j * N)                   # (1 / 2 pi i) oint F dz ~ sum F(z_n) w_n
+        return z, w, {"c": c, "rho": rho, "N": N, "growth": gr, "roundoff": 1e-16 * math.exp(gr)}
+
+    def one_point(self, fs, b=None, growth=None, target=1e-12):
+        """tau(f(H) b) for a list of functions f(z) sharing one contour."""
+        z, w, info = self.contour(growth, target)
+        g = self.solve(z)
+        val = self.alg.tau(g) if b is None else self.alg.tau(self.alg.mul(g, b))
+        return np.array([np.sum(f(z) * w * val) for f in fs]), info
+
+    def multipoint(self, bs, fsets, growth, target=1e-10, verbose=False):
+        """tau(f_1(H) b_1 f_2(H) b_2 ... f_p(H) b_p) for every function set in fsets
+        (each a list of p functions), p = len(bs) in 1..4."""
+        alg, Rt = self.alg, self.Rt
+        p = len(bs)
+        z, w, info = self.contour(growth, target)
+        N = len(z)
+        t0 = time.time()
+        g = self.solve(z)                                         # (N, nB)
+        Rg = Rt.R(g)
+        I = np.eye(alg.nB)
+        Wt = [[f(z) * w for f in fs] for fs in fsets]             # per set, per slot: (N,)
+        if p == 1:
+            val = alg.tau(alg.mul(g, bs[0]))
+            out = np.array([np.sum(W[0] * val) for W in Wt])
+            info["seconds"] = time.time() - t0
+            return out, info
+
+        def ex(arr, a, b, i, j):
+            """arr over variables a..b (+ nB) -> broadcast shape over i..j."""
+            shp = [1] * (j - i + 1)
+            for v in range(a, b + 1):
+                shp[v - i] = N
+            return arr.reshape(tuple(shp) + arr.shape[-1:] if arr.ndim == (b - a + 2) else tuple(shp) + arr.shape[-2:])
+
+        # (z_i, z_j) linear maps: A = L_{G_i} R_{G_j} Lin(g_i, g_j); stored as (I - A)^{-1}
+        gi = g[:, None, :]
+        gj = g[None, :, :]
+        Lin = np.broadcast_to(Rt.lin(gi, gj), (N, N, alg.nB, alg.nB))
+        A = np.einsum("iab,jbc,ijcd->ijad", alg.lmat(g), alg.rmat(g), Lin)
+        Ainv = np.linalg.inv(I - A)                               # (N, N, nB, nB)
+        blk = {(i, i): g for i in range(p)}
+        Rb = {(i, i): Rg for i in range(p)}
+
+        def chains_rest(i, j, getb):
+            """sum over orders and chains i..j of R with no slot equal to the (i, j) block."""
+            tot = np.zeros(alg.nB, np.complex128)
+            for k, T in Rt.T.items():
+                r = k - 1
+                for cut in itertools.combinations_with_replacement(range(i, j + 1), r - 1):
+                    cs = (i,) + cut + (j,)
+                    slots = list(zip(cs[:-1], cs[1:]))
+                    if (i, j) in slots:
+                        continue
+                    args = [getb(a_, b_) for a_, b_ in slots]
+                    tot = tot + fp_contract(T, args)
+            return tot
+
+        def solve_block(i, j, getb, getR, AinvE):
+            Gii = getb(i, i)
+            Gjj = getb(j, j)
+            rest = chains_rest(i, j, getb)
+            Ci = rest + (bs[i] if j == i + 1 else 0)
+            C = alg.mul(alg.mul(Gii, Ci), Gjj)
+            for kk in range(i + 1, j):
+                inner = getR(kk, j) + (bs[kk] if j == kk + 1 else 0)
+                C = C + alg.mul(alg.mul(getb(i, kk), inner), Gjj)
+            X = np.einsum("...ab,...b->...a", AinvE, C)
+            LinE = Rt.lin(getb(i, i), getb(j, j))
+            Rij = np.einsum("...ab,...b->...a", LinE, X) + rest
+            return X, Rij
+
+        # full blocks for intervals not containing both ends (sizes up to N^(p-1))
+        for L in range(1, p):
+            for i in range(0, p - L):
+                j = i + L
+                if i == 0 and j == p - 1:
+                    continue
+
+                def getb(a_, b_, i=i, j=j):
+                    return ex(blk[(a_, b_)], a_, b_, i, j)
+
+                def getR(a_, b_, i=i, j=j):
+                    return ex(Rb[(a_, b_)], a_, b_, i, j)
+
+                AinvE = Ainv.reshape((N,) + (1,) * (L - 1) + (N, alg.nB, alg.nB))
+                blk[(i, j)], Rb[(i, j)] = solve_block(i, j, getb, getR, AinvE)
+        # the (0, p-1) block, chunked over z_0
+        out = np.zeros(len(fsets), np.complex128)
+        i, j = 0, p - 1
+        for n0 in range(N):
+            def getb(a_, b_):
+                arr = blk[(a_, b_)]
+                if a_ == 0:
+                    arr = arr[n0:n0 + 1]
+                return ex_chunk(arr, a_, b_)
+
+            def getR(a_, b_):
+                arr = Rb[(a_, b_)]
+                if a_ == 0:
+                    arr = arr[n0:n0 + 1]
+                return ex_chunk(arr, a_, b_)
+
+            def ex_chunk(arr, a_, b_):
+                shp = [1] * p
+                for v in range(a_, b_ + 1):
+                    shp[v] = 1 if v == 0 else N
+                return arr.reshape(tuple(shp) + (alg.nB,))
+
+            AinvE = Ainv[n0:n0 + 1].reshape((1,) + (1,) * (p - 2) + (N, alg.nB, alg.nB))
+            X, _ = solve_block(i, j, getb, getR, AinvE)
+            val = alg.tau(alg.mul(X, bs[p - 1]))                  # (1, N, ..., N)
+            for si, W in enumerate(Wt):
+                wt = W[0][n0]
+                acc = val[0]
+                for a_ in range(1, p):
+                    acc = np.tensordot(W[a_], acc, axes=([0], [0])) if a_ == 1 else np.tensordot(W[a_], acc, axes=([0], [0]))
+                out[si] += wt * acc
+        info["seconds"] = time.time() - t0
+        if verbose:
+            print(f"# multipoint p={p}: N={N} nodes, rho={info['rho']:.3f}, {info['seconds']:.1f} s")
+        return out, info
+
+
+# ============================================================================================
+# 7. References beyond dense matrices: sparse typicality and PyQrack
+# ============================================================================================
+
+class FpSparseRef:
+    """tau(X) ~ <psi|X|psi> over random states (Haar via Gaussian vectors) on scipy sparse H;
+    statistical error about 2^(-n/2) / sqrt(R). Practical to n = 20."""
+
+    def __init__(self, model, states=8, seed=1234, spike=None, lam=0.0):
+        extra = [(lam, spike[0][0], spike[1][0])] if (spike is not None and lam != 0.0) else []
+        self.H = fp_sparse_model(model, extra)
+        self.n = model.n
+        self.dim = 1 << model.n
+        rng = np.random.default_rng(seed)
+        self.psis = []
+        for _ in range(states):
+            v = rng.normal(size=self.dim) + 1j * rng.normal(size=self.dim)
+            self.psis.append(v / np.linalg.norm(v))
+
+    def _U(self, v, t):
+        from scipy.sparse.linalg import expm_multiply
+        return expm_multiply(-1j * t * self.H, v) if t != 0 else v.copy()
+
+    def _thermal(self, v, beta):
+        from scipy.sparse.linalg import expm_multiply
+        return expm_multiply(-0.5 * beta * self.H, v) if beta != 0 else v.copy()
+
+    def _op(self, xz):
+        rows, cols, ph = _fp_pauli_action(self.n, xz[0][0], xz[1][0])
+        return rows, ph
+
+    def _apply(self, op, v):
+        rows, ph = op
+        out = np.empty_like(v)
+        out[rows] = ph * v
+        return out
+
+    def stats(self, vals):
+        vals = np.array(vals)
+        return vals.mean(axis=0), vals.std(axis=0, ddof=1) / math.sqrt(len(vals)) if len(vals) > 1 else 0 * vals[0]
+
+    def amp(self, ts):
+        """ts: a uniform grid starting at 0 (one expm_multiply sweep per state)."""
+        from scipy.sparse.linalg import expm_multiply
+        ts = np.asarray(ts, float)
+        out = []
+        for v in self.psis:
+            if len(ts) > 2 and np.allclose(np.diff(ts), ts[1] - ts[0]) and ts[0] == 0:
+                vs = expm_multiply(-1j * self.H, v, start=0.0, stop=ts[-1], num=len(ts), endpoint=True)
+                out.append([np.vdot(v, w) for w in vs])
+            else:
+                out.append([np.vdot(v, self._U(v, t)) for t in ts])
+        return self.stats(out)
+
+    def Z(self, betas):
+        out = []
+        for v in self.psis:
+            out.append([np.vdot(w := self._thermal(v, b), w).real for b in betas])
+        return self.stats(out)
+
+    def thermal(self, betas, A):
+        op = self._op(A)
+        num, den = [], []
+        for v in self.psis:
+            ws = [self._thermal(v, b) for b in betas]
+            num.append([np.vdot(w, self._apply(op, w)).real for w in ws])
+            den.append([np.vdot(w, w).real for w in ws])
+        return np.mean(num, axis=0) / np.mean(den, axis=0)
+
+    def toc(self, ts, beta, A):
+        op = self._op(A)
+        res, den = [], []
+        for v in self.psis:
+            vb = self._thermal(v, beta)
+            row = []
+            for t in ts:
+                # <vb| U^dag A U A |vb>
+                left = self._apply(op, self._U(vb, t))
+                right = self._U(self._apply(op, vb), t)
+                row.append(np.vdot(left, right))
+            res.append(row)
+            den.append(np.vdot(vb, vb).real)
+        return np.mean(res, axis=0) / np.mean(den)
+
+    def otoc(self, ts, beta, A, B):
+        oa, ob = self._op(A), self._op(B)
+        res, den = [], []
+        for v in self.psis:
+            vb = self._thermal(v, beta)
+            row = []
+            for t in ts:
+                def At(u):
+                    return self._U(self._apply(oa, self._U(u, t)), -t)
+                w = At(self._apply(ob, At(self._apply(ob, vb))))
+                row.append(np.vdot(vb, w))
+            res.append(row)
+            den.append(np.vdot(vb, vb).real)
+        return np.mean(res, axis=0) / np.mean(den)
+
+
+def _fp_qrack_term(x, z, n):
+    from pyqrack import Pauli
+    qs, bs = [], []
+    for q in range(n):
+        xb = (int(x[q // 64]) >> (q % 64)) & 1
+        zb = (int(z[q // 64]) >> (q % 64)) & 1
+        if xb or zb:
+            qs.append(q)
+            bs.append(Pauli.PauliY if (xb and zb) else (Pauli.PauliX if xb else Pauli.PauliZ))
+    return bs, qs
+
+
+def fp_qrack_cexp(sim, bs, qs, phi, anc):
+    """controlled e^{i phi P} (P = prod bs on qs) with control anc: basis change to Z, a CNOT
+    parity ladder onto the last qubit, controlled e^{i phi Z}, undone. (PyQrack's mcexp is used for
+    the single-qubit Z rotation only: on pyqrack-cpu 2.32.0 a controlled XX string left the state
+    unchanged in our check, while ZX and single-qubit strings were applied.)"""
+    from pyqrack import Pauli
+    for b, q in zip(bs, qs):
+        if b == Pauli.PauliX:
+            sim.h(q)
+        elif b == Pauli.PauliY:
+            sim.adjs(q)
+            sim.h(q)
+    last = qs[-1]
+    for q in qs[:-1]:
+        sim.mcx([q], last)
+    sim.mcexp([Pauli.PauliZ], phi, [anc], [last])
+    for q in reversed(qs[:-1]):
+        sim.mcx([q], last)
+    for b, q in zip(bs, qs):
+        if b == Pauli.PauliX:
+            sim.h(q)
+        elif b == Pauli.PauliY:
+            sim.h(q)
+            sim.s(q)
+
+
+class FpQrackRef:
+    """spectral amplitude by a Hadamard test on PyQrack: random product (1-design) states,
+    second-order Trotter with controlled Pauli exponentials, all t of a grid in one pass."""
+
+    def __init__(self, model, gpu=False, seed=4321):
+        self.model = model
+        self.gpu = gpu
+        self.rng = np.random.default_rng(seed)
+        self.terms = [_fp_qrack_term(model.x[i], model.z[i], model.n) for i in range(model.m)]
+
+    def amp(self, t_max, dt, samples):
+        from pyqrack import Pauli
+        n = self.model.n
+        steps = int(round(t_max / dt))
+        ts = np.arange(steps + 1) * dt
+        vals = np.zeros((samples, steps + 1), np.complex128)
+        t0 = time.time()
+        for s in range(samples):
+            sim = sg_sim(n + 1, self.gpu)
+            anc = n
+            for q in range(n):
+                th = math.acos(1 - 2 * self.rng.random())
+                sim.u(q, th, 2 * math.pi * self.rng.random(), 2 * math.pi * self.rng.random())
+            sim.h(anc)
+            vals[s, 0] = 1.0
+            order = list(range(self.model.m))
+            for step_i in range(1, steps + 1):
+                for i in order + order[::-1]:
+                    bs, qs = self.terms[i]
+                    fp_qrack_cexp(sim, bs, qs, -self.model.c[i] * dt / 2, anc)
+                ex = sim.pauli_expectation([anc], [Pauli.PauliX])
+                ey = sim.pauli_expectation([anc], [Pauli.PauliY])
+                vals[s, step_i] = ex + 1j * ey
+            del sim
+        sec = time.time() - t0
+        mean = vals.mean(axis=0)
+        err = vals.std(axis=0, ddof=1) / math.sqrt(samples) if samples > 1 else np.zeros(steps + 1)
+        return ts, mean, err, sec
+
+
+# ============================================================================================
+# 8. Loop structure and the compressed register
+# ============================================================================================
+
+def fp_gf2_rows(model):
+    """each term as a Python int of 2n bits (x | z << n)."""
+    out = []
+    for i in range(model.m):
+        xv = sum(int(model.x[i, w]) << (64 * w) for w in range(model.x.shape[1]))
+        zv = sum(int(model.z[i, w]) << (64 * w) for w in range(model.z.shape[1]))
+        out.append(xv | (zv << model.n))
+    return out
+
+
+def fp_gf2_rank(vecs):
+    basis = {}
+    for v in vecs:
+        while v:
+            h = v.bit_length() - 1
+            if h in basis:
+                v ^= basis[h]
+            else:
+                basis[h] = v
+                break
+    return len(basis)
+
+
+def fp_loop_census(model, max_len=6):
+    """number of sets of distinct terms of size L <= max_len whose product is proportional to I
+    (meet in the middle on XOR sums of subsets of size <= ceil(max_len / 2))."""
+    rows = fp_gf2_rows(model)
+    m = len(rows)
+    half = (max_len + 1) // 2
+    sums = {}
+    for s in range(1, half + 1):
+        for comb in itertools.combinations(range(m), s):
+            v = 0
+            for i in comb:
+                v ^= rows[i]
+            sums.setdefault(v, []).append(frozenset(comb))
+    found = {L: set() for L in range(2, max_len + 1)}
+    for v, sets in sums.items():
+        for a, b in itertools.combinations_with_replacement(sets, 2):
+            if a == b:
+                continue
+            if a & b:
+                continue
+            L = len(a) + len(b)
+            if L <= max_len:
+                found[L].add(a | b)
+    return {L: len(s) for L, s in found.items()}
+
+
+def fp_compression(model):
+    """GF(2) rank g of the terms, symplectic rank 2r of their commutation matrix, centre c = g - 2r:
+    the terms act faithfully on r qubits times 2^c sectors (Gunderman et al.), about m/2 when
+    m <= 2n."""
+    m = model.m
+    S = (fp_comm_sign(model.x[:, None, :], model.z[:, None, :], model.x[None, :, :], model.z[None, :, :]) < 0)
+    rowsS = [sum(1 << j for j in range(m) if S[i, j]) for i in range(m)]
+    rank_comm = fp_gf2_rank(rowsS)
+    g = fp_gf2_rank(fp_gf2_rows(model))
+    r = rank_comm // 2
+    c = g - rank_comm
+    return {"gf2_rank": g, "comm_rank": rank_comm, "r": r, "centre": c,
+            "qubits": min(model.n, r + c), "qubits_sectors": r, "sectors_log2": c}
+
+
+# ============================================================================================
+# 9. Budget formulas (Table 1, the comparisons and the small-precision appendix)
+# ============================================================================================
+
+FP_OMEGA_RANGE = (2.0, 2.25)          # as stated in the paper for the fast-matrix-multiplication remark
+
+
+def fp_pauli_count_C(m, ell):
+    """C(m, l) = m sum_{j=0}^{l/2-1} sum_{0<=k<=j, k = j mod 2} binom(m, k): the Pauli operators in H^(l/2)."""
+    tot = 0
+    for j in range(ell // 2):
+        tot += sum(math.comb(m, k) for k in range(j % 2, j + 1, 2))
+    return m * tot
+
+
+def fp_ell_for(eps, m, C):
+    """smallest even l with the cumulant part (C (l+2) / m)^((l+2)/4) <= eps / 2; None if the
+    expansion reaches its floor first."""
+    best = None
+    for ell in range(2, 4 * m + 2, 2):
+        err = (C * (ell + 2) / m) ** ((ell + 2) / 4)
+        if best is None or err < best[1]:
+            best = (ell, err)
+        if err <= eps / 2:
+            return ell, err
+        if (C * (ell + 2) / m) > 1:
+            break
+    return None, best[1]
+
+
+def fp_taylor_L(eps, t):
+    L = 1
+    while L < 100000:
+        if t == 0 or (2 * math.e * t / L) ** L <= eps / 2:
+            return L
+        L += 1
+    return L
+
+
+def fp_floor_and_crossover(m, C):
+    ell_star = m / (math.e * C)
+    floor = math.exp(-ell_star / 4)
+    c = 1.0 / (4 * math.e * C * math.log(2))
+    return {"ell_star": ell_star, "floor": floor, "c": c}
+
+
+def fp_budget_row(n, m, eps, t, beta=0.0, delta=0.01, C=1.0, A=1.0, sv_qubits=None, label=""):
+    ell, err_c = fp_ell_for(eps, m, C)
+    L = fp_taylor_L(eps, max(t, beta))
+    ops = n * fp_pauli_count_C(m, ell) if ell else float("inf")
+    expo = 2 + 1 / math.log(m)
+    q = sv_qubits if sv_qubits is not None else min(n, int(math.ceil(m / 2)))
+    sv_time = A * (2.0 ** q + eps ** -2)
+    fl = fp_floor_and_crossover(m, C)
+    poly = {"amp": 1.0, "Z": (1 + beta) ** 2, "thermal": (1 + beta) ** 5,
+            "toc_otoc": (1 + beta) ** 3 * (1 + beta + t) ** 2, "spiked": (1 + t) ** 2}
+    return {
+        "label": label, "n": n, "m": m, "eps": eps, "t": t, "beta": beta, "delta": delta, "C": C,
+        "ell": ell, "cumulant_err": err_c, "taylor_L": L,
+        "classical_pauli_ops": ops,
+        "table1_runtime": {k: (n / delta) * (1 / eps) ** expo * v for k, v in poly.items()},
+        "fastmm_exponent": [2 * w / 3 for w in FP_OMEGA_RANGE],
+        "quantum_gates": n * m ** 1.5 * max(t, 1.0) / eps ** 2,
+        "quantum_gates_ae": n * m ** 1.5 * max(t, 1.0) / eps,
+        "sv_qubits": q, "sv_time": sv_time, "sv_bytes_fp32": 8 * 2.0 ** q,
+        "floor": fl["floor"], "ell_star": fl["ell_star"], "floor_c": fl["c"],
+        "below_floor": eps < fl["floor"],
+        "poly_advantage_window": eps < fl["floor"] and fl["c"] < 0.25,
+        "thm_m_ge_n3": m >= n ** 3, "conj_m_ge_n": m >= n,
+        "t_window": n / max(1.0, math.log(n)), "t_ok": max(t, beta) < n / max(1.0, math.log(n)),
+        "loopfree_order": n / max(1.0, math.log(n)),
+    }
+
+
+# ============================================================================================
+# 10. SYK: q_eff, Lanczos coefficients, the q-Gaussian (double-scaled) tail
+# ============================================================================================
+
+def fp_lanczos_from_moments(mom, K):
+    """recursion coefficients a_0..a_{K-1}, b_1..b_{K-1} of the spectral measure from moments
+    0..2K-1: Stieltjes procedure on the moment functional (monic orthogonal polynomials)."""
+    a = np.zeros(K)
+    b = np.zeros(K)
+    P = [np.array([1.0])]
+    norms = [mom[0]]
+
+    def ip(p, q):
+        r = np.convolve(p, q)
+        return sum(r[i] * mom[i] for i in range(len(r)) if i < len(mom))
+
+    def xp(p):
+        return np.concatenate([[0.0], p])
+
+    a[0] = ip(xp(P[0]), P[0]) / norms[0]
+    for k in range(1, K):
+        prev = P[-1]
+        nxt = xp(prev) - a[k - 1] * np.concatenate([prev, [0.0]])
+        if k >= 2:
+            nxt = nxt - b[k - 1] ** 2 * np.concatenate([P[-2], [0.0, 0.0]])
+        nn = ip(nxt, nxt)
+        if nn <= 0 or len(nxt) * 2 - 1 > len(mom):
+            return a[:k], b[:k]
+        b[k] = math.sqrt(nn / norms[-1])
+        P.append(nxt)
+        norms.append(nn)
+        if 2 * k + 1 < len(mom):
+            a[k] = ip(xp(nxt), nxt) / nn
+    return a, b
+
+
+def fp_jacobi_amp(a, b, ts):
+    from scipy.linalg import eigh_tridiagonal
+    w, V = eigh_tridiagonal(a, b[1:len(a)])
+    wt = V[0] ** 2
+    return np.array([np.sum(wt * np.exp(-1j * w * t)) for t in np.atleast_1d(ts)])
+
+
+def fp_qgauss_coeffs(var, q, K):
+    """q-Gaussian (q-Hermite) recursion: a_n = 0, b_n^2 = var (1 - q^n) / (1 - q)."""
+    b = np.zeros(K)
+    for nn in range(1, K):
+        b[nn] = math.sqrt(var * ((1 - q ** nn) / (1 - q) if abs(1 - q) > 1e-12 else nn))
+    return np.zeros(K), b
+
+
+def fp_tail_amp(mom, ts, tail="qgauss", K=None):
+    """long-time prediction from the measured low moments: measured Lanczos coefficients, then the
+    q-Gaussian (tail='qgauss', q from tau(H^4)) or free (tail='free', b_n = last b) continuation."""
+    var = mom[2]
+    q = mom[4] / var ** 2 - 2 if len(mom) > 4 else 0.0
+    K = K or fp_fock_dim_for(np.max(ts))
+    a_m, b_m = fp_lanczos_from_moments(mom, (len(mom) + 1) // 2)
+    a = np.zeros(K)
+    b = np.zeros(K)
+    if tail == "qgauss":
+        a_q, b_q = fp_qgauss_coeffs(var, max(min(q, 0.999), -0.999), K)
+        b[:] = b_q
+    else:
+        b[1:] = b_m[-1] if len(b_m) > 1 else math.sqrt(var)
+    a[:len(a_m)] = a_m
+    b[1:len(b_m)] = b_m[1:]
+    return fp_jacobi_amp(a, b, ts), q
+
+
+# ============================================================================================
+# 11. Command line
+# ============================================================================================
+
+def fp_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def fp_emit(args, rec):
+    rec = dict(rec)
+    rec.setdefault("when", fp_now())
+    rec.setdefault("version", FP_VERSION)
+    if getattr(args, "out", None):
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "a") as f:
+            f.write(json.dumps(rec, default=_fp_jsonable) + "\n")
+
+
+def _fp_jsonable(o):
+    if isinstance(o, np.ndarray):
+        if np.iscomplexobj(o):
+            return {"re": o.real.tolist(), "im": o.imag.tolist()}
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.bool_):
+        return bool(o)
+    if isinstance(o, complex):
+        return {"re": o.real, "im": o.imag}
+    return str(o)
+
+
+def fp_add_model_args(p, n=18, m=80):
+    p.add_argument("--model", choices=["pauli", "syk", "sykdense"], default="pauli",
+                   help="sparse Pauli model (default), stargate's sparse q=4 SYK side, or dense SYK")
+    p.add_argument("--n", type=int, default=n, help="qubits (pauli model)")
+    p.add_argument("--m", type=int, default=m, help="terms (pauli model)")
+    p.add_argument("--N", type=int, default=16, help="Majoranas (syk models; n = N/2 qubits)")
+    p.add_argument("--k", type=int, default=2, help="hyperedges per Majorana / 4 (sparse syk: k N terms)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", default=None, help="append JSONL records here")
+
+
+def fp_add_ref_args(p):
+    p.add_argument("--ref", choices=["auto", "dense", "sparse", "qrack", "none"], default="auto",
+                   help="reference: dense (n <= 12), sparse typicality (n <= 20), PyQrack Hadamard test")
+    p.add_argument("--states", type=int, default=6, help="random states for sparse / PyQrack references")
+    p.add_argument("--gpu", action="store_true", help="PyQrack on OpenCL (never CUDA)")
+
+
+def fp_build_model(a):
+    if a.model == "pauli":
+        return fp_sparse_pauli_model(a.n, a.m, a.seed)
+    if a.model == "syk":
+        return fp_syk_model(a.N, a.k, a.seed)
+    return fp_syk_model(a.N, a.k, a.seed, dense=True)
+
+
+def fp_pick_ref(a, n):
+    if a.ref != "auto":
+        return a.ref
+    if n <= FP_DENSE_MAX_N:
+        return "dense"
+    if n <= 20:
+        return "sparse"
+    return "none"
+
+
+def fp_parse_pauli(label, n, rng=None):
+    """'Z0', 'X3', 'Z0X1', a full label of length n, or 'random' (a fixed string independent of H)."""
+    if label == "random":
+        rng = rng or np.random.default_rng(99)
+        x, z = fp_random_paulis(n, 1, rng)
+        return x, z
+    if len(label) == n and all(ch in "IXYZ" for ch in label.upper()):
+        return fp_pauli_from_label(label)
+    lab = ["I"] * n
+    i = 0
+    while i < len(label):
+        ch = label[i].upper()
+        j = i + 1
+        while j < len(label) and label[j].isdigit():
+            j += 1
+        lab[int(label[i + 1:j])] = ch
+        i = j
+    return fp_pauli_from_label("".join(lab))
+
+
+def fp_fmt(v, w=10, p=3):
+    if v is None:
+        return "-".rjust(w)
+    if isinstance(v, (bool, np.bool_)):
+        return ("yes" if v else "no").rjust(w)
+    if isinstance(v, (int, np.integer)):
+        return f"{int(v):,}".rjust(w)
+    v = float(v)
+    if not math.isfinite(v):
+        return "-".rjust(w)
+    if v == 0:
+        return "0".rjust(w)
+    if abs(v) >= 1e5 or abs(v) < 1e-3:
+        return f"{v:.{p - 1}e}".rjust(w)
+    return f"{v:.{p}g}".rjust(w) if abs(v) >= 1 else f"{v:.{p}f}".rjust(w)
+
+
+def fp_print_table(head, rows):
+    widths = [max(len(str(h)), *(len(str(r[i])) for r in rows)) for i, h in enumerate(head)]
+    print("| " + " | ".join(str(h).ljust(w) for h, w in zip(head, widths)) + " |")
+    print("|" + "|".join("-" * (w + 2) for w in widths) + "|")
+    for r in rows:
+        print("| " + " | ".join(str(c).strip().ljust(w) for c, w in zip(r, widths)) + " |")
+
+
+# --- budget ------------------------------------------------------------------------------------
+
+def cmd_fp_budget(a):
+    rows = []
+    cases = []
+    for n in a.n:
+        for m in a.m:
+            for eps in a.eps:
+                cases.append((f"pauli n={n} m={m}", n, m, eps))
+    if a.stargate:
+        for N in a.stargate_N:
+            for k in a.stargate_k:
+                for eps in a.eps:
+                    cases.append((f"ER-GATE H_L N={N} k={k}", N // 2, k * N, eps))
+    head = ["case", "eps", "l", "Pauli ops (n C(m,l))", "Table 1 amp", "quantum gates", "with AE",
+            "SV qubits", "SV time", "floor", "eps < floor", "m >= n^3", "t < n/log n"]
+    for lab, n, m, eps in cases:
+        r = fp_budget_row(n, m, eps, a.t, a.beta, a.delta, a.C, a.A, label=lab)
+        rows.append([lab, fp_fmt(eps, 8), r["ell"] if r["ell"] else "floor", fp_fmt(r["classical_pauli_ops"]),
+                     fp_fmt(r["table1_runtime"]["amp"]), fp_fmt(r["quantum_gates"]), fp_fmt(r["quantum_gates_ae"]),
+                     r["sv_qubits"], fp_fmt(r["sv_time"]), fp_fmt(r["floor"]), fp_fmt(r["below_floor"], 4),
+                     fp_fmt(r["thm_m_ge_n3"], 4), fp_fmt(r["t_ok"], 4)])
+        fp_emit(a, dict(test="fp_budget", **r))
+    print(f"# budget: t = {a.t}, beta = {a.beta}, delta = {a.delta}, C = {a.C}, SV prefactor A = {a.A}")
+    fp_print_table(head, rows)
+    lo, hi = [2 * w / 3 for w in FP_OMEGA_RANGE]
+    print(f"# fast matrix multiplication: (1/eps)^(2 omega / 3 + o(1)), exponent {lo:.2f} to {hi:.2f}, "
+          f"when 1/eps is subexponential in m")
+    print("# m = Omega(n) instead of Omega(n^3) under the paper's combinatorial conjecture")
+
+
+# --- cumulants -----------------------------------------------------------------------------------
+
+def cmd_fp_cumulants(a):
+    M = fp_build_model(a)
+    t0 = time.time()
+    mom, sizes = fp_moments_exact(M, a.ell)
+    sec = time.time() - t0
+    kap = fp_free_cumulants(mom)
+    C = fp_fit_C(kap, M.m)
+    norm = mom[2]
+    print(f"# {M.name} n={M.n} m={M.m} seed={a.seed}: moments to {a.ell} in {sec:.1f} s; "
+          f"H^(k/2) sizes {[sizes[j] for j in sorted(sizes)]}")
+    print(f"# fitted C = {C:.3f} in |kappa_k| ~ (C k / m)^(k/4)")
+    rows = []
+    for k in range(2, a.ell + 1):
+        pred = (C * k / M.m) ** (k / 4) if k % 2 == 0 and k >= 4 else None
+        rows.append([k, fp_fmt(mom[k], 12, 6), fp_fmt(kap[k] / norm ** (k / 2), 12, 4), fp_fmt(pred, 10)])
+    fp_print_table(["k", "tau(H^k)", "kappa_k / kappa_2^(k/2)", "(C k / m)^(k/4)"], rows)
+    rec = dict(test="fp_cumulants", model=M.name, n=M.n, m=M.m, seed=a.seed, ell=a.ell, moments=mom,
+               kappa=kap, C=C, sizes=[sizes[j] for j in sorted(sizes)], seconds=sec, meta=M.meta)
+    if a.mc:
+        mc, err = fp_moments_mc(M, a.ell, a.mc, np.random.default_rng(a.seed + 1))
+        rows = [[k, fp_fmt(mom[k], 12, 6), fp_fmt(mc[k], 12, 6), fp_fmt(err[k], 10)] for k in range(2, a.ell + 1, 2)]
+        print(f"# Monte Carlo over {a.mc:,} index tuples per order")
+        fp_print_table(["k", "exact", "Monte Carlo", "std error"], rows)
+        rec.update(mc=mc, mc_err=err, mc_samples=a.mc)
+    fp_emit(a, rec)
+
+
+def cmd_fp_loops(a):
+    M = fp_build_model(a)
+    t0 = time.time()
+    census = fp_loop_census(M, a.max_len)
+    comp = fp_compression(M)
+    sec = time.time() - t0
+    exp = {L: math.comb(M.m, L) * 4.0 ** (-M.n) for L in census}
+    print(f"# {M.name} n={M.n} m={M.m}: loops (products of L distinct terms proportional to I), {sec:.1f} s")
+    fp_print_table(["L", "loops", "expected, random (C(m,L) 4^-n)"], [[L, census[L], fp_fmt(exp[L])] for L in census])
+    fp_print_table(["GF(2) rank", "commutation rank 2r", "centre c", "register: r qubits x 2^c sectors", "qubits r + c"],
+                [[comp["gf2_rank"], comp["comm_rank"], comp["centre"], f"{comp['r']} x 2^{comp['centre']}",
+                  comp["qubits"]]])
+    fp_emit(a, dict(test="fp_loops", model=M.name, n=M.n, m=M.m, seed=a.seed, census=census, expected=exp,
+                 **comp, seconds=sec))
+
+
+# --- spectral amplitude --------------------------------------------------------------------------
+
+def fp_reference_amp(a, M, ts, spike=None, lam=0.0):
+    ref = fp_pick_ref(a, M.n)
+    t0 = time.time()
+    if ref == "dense":
+        ex = FpExactRef(M, spike, lam)
+        val, err = ex.amp(ts), np.zeros(len(ts))
+    elif ref == "sparse":
+        sp = FpSparseRef(M, a.states, spike=spike, lam=lam)
+        val, err = sp.amp(ts)
+    elif ref == "qrack":
+        if spike is not None and lam != 0.0:
+            raise SystemExit("the PyQrack reference covers the unspiked amplitude")
+        q = FpQrackRef(M, a.gpu)
+        dt = ts[1] - ts[0]
+        tt, val, err, _ = q.amp(ts[-1], dt, a.states)
+    else:
+        return ref, None, None, 0.0
+    return ref, np.asarray(val), np.asarray(err), time.time() - t0
+
+
+def fp_window_err(pred, ref, ts, lo, hi):
+    sel = (ts >= lo) & (ts <= hi)
+    return float(np.max(np.abs(pred[sel] - ref[sel]))) if np.any(sel) else float("nan")
+
+
+def cmd_fp_amp(a):
+    M = fp_build_model(a)
+    ts = np.round(np.arange(0, a.t_max + 1e-9, a.dt), 10)
+    t0 = time.time()
+    mom, sizes = fp_moments_exact(M, max(a.ells))
+    kap = fp_free_cumulants(mom)
+    sec_m = time.time() - t0
+    ref, rv, re_, sec_r = fp_reference_amp(a, M, ts)
+    print(f"# {M.name} n={M.n} m={M.m} seed={a.seed}: moments {sec_m:.1f} s, reference {ref} {sec_r:.1f} s")
+    preds = {}
+    rows = []
+    sc = fp_semicircle_amp(ts, mom[2])
+    for ell in a.ells:
+        t1 = time.time()
+        preds[ell] = fp_fock_amp(kap, ell, ts)
+        sec = time.time() - t1
+        r = [ell, fp_fmt(sec, 8)]
+        if rv is not None:
+            for lo, hi in a.windows:
+                r.append(fp_fmt(fp_window_err(preds[ell], rv, ts, lo, hi), 10))
+        rows.append(r)
+    head = ["l", "seconds"] + ([f"max |err| t in [{lo:g}, {hi:g}]" for lo, hi in a.windows] if rv is not None else [])
+    if rv is not None:
+        rows.append(["semicircle", "-"] + [fp_fmt(fp_window_err(sc, rv, ts, lo, hi), 10) for lo, hi in a.windows])
+        if re_ is not None and np.any(re_ > 0):
+            rows.append(["reference std err", "-"] + [fp_fmt(float(np.max(re_[(ts >= lo) & (ts <= hi)])), 10)
+                                                      for lo, hi in a.windows])
+    fp_print_table(head, rows)
+    print(f"# finite-register floor: late-time |Z(t)| of one instance fluctuates at about 2^(-n/2) = {2 ** (-M.n / 2):.1e}; "
+          f"the theorem's window is t = o(n / log n), n / log n = {M.n / math.log(M.n):.1f}")
+    show = [t for t in a.show if t <= a.t_max]
+    if show:
+        idx = [int(round(t / a.dt)) for t in show]
+        r2 = []
+        for i in idx:
+            r2.append([fp_fmt(ts[i], 6), fp_fmt(sc[i].real, 12, 6)] + [fp_fmt(preds[l][i].real, 12, 6) for l in a.ells]
+                      + ([fp_fmt(rv[i].real, 12, 6)] if rv is not None else []))
+        fp_print_table(["t", "semicircle"] + [f"l={l}" for l in a.ells] + (["reference"] if rv is not None else []), r2)
+    fp_emit(a, dict(test="fp_amp", model=M.name, n=M.n, m=M.m, seed=a.seed, t=ts, ells=a.ells,
+                 pred={str(l): preds[l] for l in a.ells}, semicircle=sc, ref=ref, ref_val=rv, ref_err=re_,
+                 kappa=kap, seconds_moments=sec_m, seconds_ref=sec_r, meta=M.meta))
+
+
+# --- thermal -------------------------------------------------------------------------------------
+
+def cmd_fp_thermal(a):
+    M = fp_build_model(a)
+    betas = np.array(a.betas, float)
+    i = a.term
+    Ax, Az = M.x[i:i + 1], M.z[i:i + 1]
+    lam = float(M.c[i])
+    Mp = M.without(i)
+    ref = fp_pick_ref(a, M.n)
+    ex_Z = ex_A = None
+    t0 = time.time()
+    if ref == "dense":
+        ex = FpExactRef(M)
+        ex_Z, ex_A = ex.Z(betas), ex.thermal(betas, Ax, Az)
+    elif ref == "sparse":
+        sp = FpSparseRef(M, a.states)
+        ex_Z, ex_A = sp.Z(betas)[0], sp.thermal(betas, (Ax, Az))
+    sec_r = time.time() - t0
+    print(f"# {M.name} n={M.n} m={M.m}: A = term {i} ({fp_pauli_label(Ax[0], Az[0], M.n)}), coefficient {lam:+.4f}; "
+          f"reference {ref} {sec_r:.1f} s")
+    rows = []
+    recs = {}
+    mom, _ = fp_moments_exact(M, max(a.ells))
+    kap = fp_free_cumulants(mom)
+    for ell in a.ells:
+        eng = FpFreeEngine(Mp, [(Ax[0], Az[0])], lam, ell)
+        bmax = betas.max()
+        fs = [(lambda z, b=b: np.exp(-b * z)) for b in betas]
+        Zc, info = eng.one_point(fs, None, growth=lambda aa, bb: bmax * aa)
+        ZA, _ = eng.one_point(fs, eng.alg.gen(0), growth=lambda aa, bb: bmax * aa)
+        Zf = fp_fock_Z(kap, ell, betas)
+        thermal = (ZA / Zc).real
+        recs[ell] = dict(Z_contour=Zc.real, Z_fock=Zf, A=thermal, contour=info)
+        for bi, b in enumerate(betas):
+            rows.append([ell, fp_fmt(b, 6), fp_fmt(math.log(Zf[bi]), 12, 6), fp_fmt(math.log(Zc[bi].real), 12, 6),
+                         fp_fmt(math.log(ex_Z[bi]) if ex_Z is not None else None, 12, 6),
+                         fp_fmt(thermal[bi], 12, 6), fp_fmt(ex_A[bi] if ex_A is not None else None, 12, 6)])
+    fp_print_table(["l", "beta", "log Z (Fock)", "log Z (contour)", "log Z ref", "<A>_beta", "<A>_beta ref"], rows)
+    fp_emit(a, dict(test="fp_thermal", model=M.name, n=M.n, m=M.m, seed=a.seed, term=i, coef=lam, betas=betas,
+                 pred={str(l): v for l, v in recs.items()}, ref=ref, ref_Z=ex_Z, ref_A=ex_A, meta=M.meta))
+
+
+# --- spiked --------------------------------------------------------------------------------------
+
+def fp_cusp_exponent(E, rho, lo=0.02, hi=0.15):
+    sel = (np.abs(E) > lo) & (np.abs(E) < hi) & (rho > 0)
+    if np.sum(sel) < 5:
+        return float("nan")
+    return float(np.polyfit(np.log(np.abs(E[sel])), np.log(rho[sel]), 1)[0])
+
+
+def fp_find_lambda_c(M, Q, ell, lo=0.2, hi=2.5, tol=1e-3, thresh=1e-5):
+    """bisection on the spike strength where the density at E = 0 closes (the cusp point)."""
+    def rho0(lam):
+        eng = FpFreeEngine(M, [(Q[0][0], Q[1][0])], lam, ell)
+        return float(eng.density(np.array([0.0]))[0]), eng
+    r_lo, _ = rho0(lo)
+    r_hi, _ = rho0(hi)
+    if not (r_lo > thresh and r_hi <= thresh):
+        return None, None
+    while hi - lo > tol:
+        mid = 0.5 * (lo + hi)
+        r, _ = rho0(mid)
+        if r > thresh:
+            lo = mid
+        else:
+            hi = mid
+    lam_c = 0.5 * (lo + hi)
+    eng = FpFreeEngine(M, [(Q[0][0], Q[1][0])], lam_c, ell)
+    E = np.concatenate([-np.logspace(-0.3, -3, 60), np.logspace(-3, -0.3, 60)])
+    rho = eng.density(E)
+    sel = (np.abs(E) > 0.01) & (np.abs(E) < 0.2) & (rho > 0)
+    slope = float(np.polyfit(np.log(np.abs(E[sel])), np.log(rho[sel]), 1)[0]) if np.sum(sel) > 5 else float("nan")
+    return lam_c, slope
+
+
+def cmd_fp_spiked(a):
+    M = fp_build_model(a)
+    Q = fp_parse_pauli(a.Q, M.n)
+    ts = np.round(np.arange(0, a.t_max + 1e-9, a.dt), 10)
+    rows = []
+    for lam in a.lams:
+        ref, rv, re_, sec_r = fp_reference_amp(a, M, ts, Q, lam)
+        for ell in a.ells:
+            t0 = time.time()
+            eng = FpFreeEngine(M, [(Q[0][0], Q[1][0])], lam, ell)
+            amp, E, rho = eng.amp_density(ts, a.NE)
+            sec = time.time() - t0
+            alpha = fp_cusp_exponent(E, rho)
+            r = [fp_fmt(lam, 6), ell, fp_fmt(sec, 8), fp_fmt(np.interp(0.0, E, rho), 10)]
+            if rv is not None:
+                r += [fp_fmt(fp_window_err(amp, rv, ts, lo, hi), 10) for lo, hi in a.windows]
+            rows.append(r)
+            fp_emit(a, dict(test="fp_spiked", model=M.name, n=M.n, m=M.m, seed=a.seed, Q=a.Q, lam=lam, ell=ell,
+                         t=ts, pred=amp, E=E[::4], rho=rho[::4], rho0=float(np.interp(0.0, E, rho)), cusp_alpha=alpha,
+                         ref=ref, ref_val=rv, ref_err=re_, seconds=sec, counts=eng.counts, meta=M.meta))
+    print(f"# {M.name} n={M.n} m={M.m}: H + lambda Q, Q = {fp_pauli_label(Q[0][0], Q[1][0], M.n)}; "
+          f"colours of the terms against Q: {FpFreeEngine(M, [(Q[0][0], Q[1][0])], 0.0, 2).counts.tolist()}")
+    head = ["lambda", "l", "seconds", "rho(0)"] + \
+        ([f"max |err| t in [{lo:g}, {hi:g}]" for lo, hi in a.windows] if a.ref != "none" else [])
+    fp_print_table(head, rows)
+    if a.find_cusp:
+        rows = []
+        for ell in a.ells:
+            lam_c, slope = fp_find_lambda_c(M, Q, ell)
+            rows.append([ell, fp_fmt(lam_c, 8), fp_fmt(slope, 8)])
+            fp_emit(a, dict(test="fp_spiked_cusp", model=M.name, n=M.n, m=M.m, seed=a.seed, Q=a.Q, ell=ell,
+                         lambda_c=lam_c, slope=slope))
+        print("# the instance's transition: smallest lambda with a gap at E = 0, and the density exponent there")
+        fp_print_table(["l", "lambda_c", "slope log rho near E = 0 at lambda_c"], rows)
+    print("# GUE limit (equal numbers of terms commuting and anticommuting with Q): lambda_c = 1, rho ~ |E|^(1/3)")
+
+
+# --- TOC / OTOC ----------------------------------------------------------------------------------
+
+def cmd_fp_toc(a):
+    M = fp_build_model(a)
+    A = fp_parse_pauli(a.A, M.n)
+    ts = np.array(a.ts, float)
+    beta = a.beta
+    ref = fp_pick_ref(a, M.n)
+    rv = None
+    t0 = time.time()
+    if ref == "dense":
+        rv = FpExactRef(M).toc(ts, beta, *A)
+    elif ref == "sparse":
+        rv = FpSparseRef(M, a.states).toc(ts, beta, A)
+    sec_r = time.time() - t0
+    rows = []
+    preds = {}
+    for ell in a.ells:
+        eng = FpFreeEngine(M, [(A[0][0], A[1][0])], 0.0, ell)
+        tm = ts.max()
+        growth = lambda aa, bb: 2 * tm * bb + beta * aa
+        fsets = [[(lambda z, t=t: np.exp(-beta * z + 1j * z * t)), (lambda z, t=t: np.exp(-1j * z * t))] for t in ts]
+        fsZ = [[(lambda z: np.exp(-beta * z))]]
+        a0 = eng.alg.gen(0)
+        val, info = eng.multipoint([a0, a0], fsets, growth, a.target)
+        Zb, _ = eng.multipoint([eng.alg.one], fsZ, lambda aa, bb: beta * aa, a.target)
+        preds[ell] = val / Zb[0]
+        rows.append([ell, info["N"], fp_fmt(info["rho"], 6), fp_fmt(info["seconds"], 8)] +
+                    [fp_fmt(v.real, 11, 5) for v in preds[ell]])
+    if rv is not None:
+        rows.append(["reference", "-", "-", fp_fmt(sec_r, 8)] + [fp_fmt(v.real, 11, 5) for v in rv])
+    print(f"# {M.name} n={M.n} m={M.m}: TOC Tr(A(t) A rho_beta), A = {a.A}, beta = {beta}, reference {ref}")
+    fp_print_table(["l", "nodes", "rho", "seconds"] + [f"t={t:g}" for t in ts], rows)
+    fp_emit(a, dict(test="fp_toc", model=M.name, n=M.n, m=M.m, seed=a.seed, A=a.A, beta=beta, t=ts,
+                 pred={str(l): v for l, v in preds.items()}, ref=ref, ref_val=rv, meta=M.meta))
+
+
+def cmd_fp_otoc(a):
+    M = fp_build_model(a)
+    A = fp_parse_pauli(a.A, M.n)
+    B = fp_parse_pauli(a.B, M.n)
+    ts = np.array(a.ts, float)
+    beta = a.beta
+    ref = fp_pick_ref(a, M.n)
+    rv = None
+    t0 = time.time()
+    if ref == "dense":
+        rv = FpExactRef(M).otoc(ts, beta, *A, *B)
+    elif ref == "sparse":
+        rv = FpSparseRef(M, a.states).otoc(ts, beta, A, B)
+    sec_r = time.time() - t0
+    rows = []
+    preds = {}
+    anti = fp_comm_sign(A[0], A[1], B[0], B[1])[0] < 0
+    for ell in a.ells:
+        eng = FpFreeEngine(M, [(A[0][0], A[1][0]), (B[0][0], B[1][0])], 0.0, ell)
+        tm = ts.max()
+        growth = lambda aa, bb: 4 * tm * bb + beta * aa
+        fsets = [[(lambda z, t=t: np.exp(-beta * z + 1j * z * t)), (lambda z, t=t: np.exp(-1j * z * t)),
+                  (lambda z, t=t: np.exp(1j * z * t)), (lambda z, t=t: np.exp(-1j * z * t))] for t in ts]
+        ga, gb = eng.alg.gen(0), eng.alg.gen(1)
+        val, info = eng.multipoint([ga, gb, ga, gb], fsets, growth, a.target)
+        Zb, _ = eng.multipoint([eng.alg.one], [[(lambda z: np.exp(-beta * z))]], lambda aa, bb: beta * aa, a.target)
+        preds[ell] = val / Zb[0]
+        rows.append([ell, info["N"], fp_fmt(info["rho"], 6), fp_fmt(info["seconds"], 8)] +
+                    [fp_fmt(v.real, 11, 5) for v in preds[ell]])
+    if rv is not None:
+        rows.append(["reference", "-", "-", fp_fmt(sec_r, 8)] + [fp_fmt(v.real, 11, 5) for v in rv])
+    print(f"# {M.name} n={M.n} m={M.m}: OTOC Tr(A(t) B A(t) B rho_beta), A = {a.A}, B = {a.B} "
+          f"({'anticommuting' if anti else 'commuting'}), beta = {beta}, reference {ref}")
+    print("# OTOC: virtual-device scope (devices/virtual/stargate)")
+    fp_print_table(["l", "nodes", "rho", "seconds"] + [f"t={t:g}" for t in ts], rows)
+    fp_emit(a, dict(test="fp_otoc", model=M.name, n=M.n, m=M.m, seed=a.seed, A=a.A, B=a.B, anticommuting=anti,
+                 beta=beta, t=ts, pred={str(l): v for l, v in preds.items()}, ref=ref, ref_val=rv, meta=M.meta))
+
+
+# --- SYK -----------------------------------------------------------------------------------------
+
+def cmd_fp_syk(a):
+    rows = []
+    ts = np.round(np.arange(0, a.t_max + 1e-9, a.dt), 10)
+    for N in a.Ns:
+        for seed in range(a.seed, a.seed + a.seeds):
+            M = fp_syk_model(N, a.k, seed, dense=a.dense)
+            mom, _ = fp_moments_exact(M, a.ell)
+            var = mom[2]
+            Ms = FpModel(M.n, M.x, M.z, M.c / math.sqrt(var), M.name, M.meta)      # unit variance
+            moms = np.array([mom[k] / var ** (k / 2) for k in range(len(mom))])
+            kap = fp_free_cumulants(moms)
+            qeff = moms[4] - 2.0
+            ref = fp_pick_ref(a, M.n)
+            if ref == "dense":
+                rv = FpExactRef(Ms).amp(ts)
+            elif ref == "sparse":
+                rv = FpSparseRef(Ms, a.states).amp(ts)[0]
+            else:
+                rv = None
+            pf = fp_fock_amp(kap, a.ell, ts)
+            pq, _ = fp_tail_amp(moms, ts, "qgauss")
+            pfree, _ = fp_tail_amp(moms, ts, "free")
+            sc = fp_semicircle_amp(ts)
+            errs = {}
+            labs = ("semicircle", "free cumulants", "q-Gaussian tail", "free tail")
+            if rv is not None:
+                for lab, pr in zip(labs, (sc, pf, pq, pfree)):
+                    errs[lab] = [fp_window_err(pr, rv, ts, lo, hi) for lo, hi in a.windows]
+            dens = "dense" if a.dense else f"sparse k={a.k}"
+            rows.append([N, dens, seed, M.m, fp_fmt(qeff, 8), fp_fmt(kap[6] if a.ell >= 6 else None, 9),
+                         fp_fmt(kap[8] if a.ell >= 8 else None, 9)] +
+                        [" / ".join(fp_fmt(v, 1).strip() for v in errs[l]) if l in errs else "-" for l in labs])
+            fp_emit(a, dict(test="fp_syk", N=N, k=a.k, dense=a.dense, seed=seed, terms=M.m, n=M.n, q_eff=qeff,
+                         kappa=kap, moments=moms, t=ts, pred_free=pf, pred_qgauss=pq, pred_freetail=pfree,
+                         ref=ref, ref_val=rv, errors=errs, windows=a.windows))
+    w = " / ".join(f"[{lo:g}, {hi:g}]" for lo, hi in a.windows)
+    print(f"# ER-GATE side Hamiltonian H_L (q = 4 SYK, Jordan-Wigner), unit variance; max |Z_pred - Z_ref| "
+          f"for t in {w}, l = {a.ell}")
+    fp_print_table(["N", "model", "seed", "terms", "q_eff = kappa_4", "kappa_6", "kappa_8", "semicircle",
+                 "free cumulants", "q-Gaussian tail", "free tail"], rows)
+    print("# q_eff = tau(H^4) - 2 at unit variance: 0 is the free (semicircle) point of the paper, 1 the Gaussian "
+          "(commuting terms); finite-register floor 2^(-n/2) with n = N/2")
+
+
+# --- crossover -----------------------------------------------------------------------------------
+
+def cmd_fp_crossover(a):
+    rows = []
+    for m in a.m:
+        n = max(2, m // 2)
+        M = fp_sparse_pauli_model(n, m, a.seed)
+        comp = fp_compression(M)
+        C = a.C
+        if a.measure_C:
+            mom, _ = fp_moments_exact(fp_sparse_pauli_model(min(n, 24), m, a.seed), 6)
+            C = fp_fit_C(fp_free_cumulants(mom), m)
+        fl = fp_floor_and_crossover(m, C)
+        sec_step = None
+        if a.qrack and comp["qubits"] <= a.max_qubits:
+            Mq = fp_sparse_pauli_model(comp["qubits"], m, a.seed) if comp["qubits"] != n else M
+            q = FpQrackRef(Mq, a.gpu)
+            _, _, _, sec = q.amp(a.dt, a.dt, 1)
+            sec_step = sec
+        for eps in a.eps:
+            ell, err = fp_ell_for(eps, m, C)
+            ops = n * fp_pauli_count_C(m, ell) if ell else None
+            sv = 2.0 ** comp["qubits"]
+            rows.append([m, n, comp["qubits"], fp_fmt(C, 6), fp_fmt(fl["floor"], 9), fp_fmt(fl["c"], 6), fp_fmt(eps, 8),
+                         ell if ell else "floor", fp_fmt(ops, 10), fp_fmt(sv, 10),
+                         fp_fmt(sec_step, 8) if sec_step else "-",
+                         "state vector" if (ell is None or (ops is not None and ops > sv * m)) else "cumulants"])
+            fp_emit(a, dict(test="fp_crossover", m=m, n=n, qubits=comp["qubits"], C=C, eps=eps, ell=ell, ops=ops,
+                         sv=sv, floor=fl["floor"], floor_c=fl["c"], qrack_sec_per_trotter_step=sec_step))
+    print("# small-precision regime of the appendix: m = 2n, eps down to 2^-Omega(n); "
+          "state vector on the compressed register (r + c qubits), cost per amplitude ~ m 2^q per Trotter step")
+    fp_print_table(["m", "n", "SV qubits", "C", "floor 2^-cm", "c", "eps", "l", "cumulant Pauli ops", "2^q",
+                 "PyQrack s / Trotter step", "cheaper"], rows)
+    print("# c < 1/4 leaves a polynomial quantum advantage below the floor (paper, appendix)")
+
+
+# --- selftest ------------------------------------------------------------------------------------
+
+def cmd_fp_selftest(a):
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append((name, bool(ok), detail))
+        print(f"[{len(results):2d}] {'ok  ' if ok else 'FAIL'} {name} {detail}")
+
+    rng = np.random.default_rng(1)
+    n = 5
+    x, z = fp_random_paulis(n, 6, rng)
+    A_ = FpPauliSum(n, x[:3], z[:3], rng.normal(size=3))
+    B_ = FpPauliSum(n, x[3:], z[3:], rng.normal(size=3))
+
+    def dn(P):
+        return sum(P.c[i] * fp_dense_pauli(n, P.x[i], P.z[i]) for i in range(len(P)))
+    e1 = np.abs(dn(fp_pmul(A_, B_)) - dn(A_) @ dn(B_)).max()
+    e2 = abs(fp_pinner(A_, B_) - np.trace(dn(A_) @ dn(B_)) / 2 ** n)
+    check("Pauli product and trace against dense matrices", e1 < 1e-12 and e2 < 1e-12, f"{e1:.1e} {e2:.1e}")
+
+    M = fp_sparse_pauli_model(10, 30, 3)
+    mom, _ = fp_moments_exact(M, 8)
+    w = np.linalg.eigvalsh(fp_dense_model(M))
+    e = max(abs(mom[k] - np.mean(w ** k)) for k in range(9))
+    check("moments by H^(k/2) against eigenvalues (n=10, m=30, k<=8)", e < 1e-10, f"{e:.1e}")
+
+    kap = fp_free_cumulants(mom)
+    e = np.abs(fp_moments_from_cumulants(kap, 8) - mom).max()
+    check("moment-cumulant inversion round trip", e < 1e-12, f"{e:.1e}")
+    nc = [len(fp_nc_partitions(k)) for k in range(1, 8)]
+    check("non-crossing partitions are Catalan numbers", nc == [1, 2, 5, 14, 42, 132, 429], str(nc))
+
+    ts = np.array([0.0, 1.0, 3.0, 7.0, 15.0])
+    k2 = np.zeros(3)
+    k2[2] = 1.0
+    e = np.abs(fp_fock_amp(k2, 2, ts) - fp_semicircle_amp(ts)).max()
+    check("Fock walk at l=2 is the semicircle 2 J1(2t)/t", e < 1e-10, f"{e:.1e}")
+
+    eng0 = FpFreeEngine(M, [], 0.0, 6)
+    da, _, _ = eng0.amp_density(ts)
+    fa = fp_fock_amp(eng0.kappa_univariate(), 6, ts)
+    e = np.abs(da - fa).max()
+    check("density Fourier transform equals the Fock walk (l=6)", e < 2e-4, f"{e:.1e}")
+    e = np.abs(eng0.kappa_univariate()[:7] - kap[:7]).max()
+    check("colour cumulants with no colours are the free cumulants", e < 1e-12, f"{e:.1e}")
+
+    n = 11
+    M = fp_sparse_pauli_model(n, 30, 7)
+    Q = fp_single_pauli(n, 0, "Z")
+    lam = 0.8
+    H = fp_dense_model(M, [(lam, Q[0][0], Q[1][0])])
+    D = len(H)
+    Qd = fp_dense_pauli(n, Q[0][0], Q[1][0])
+    ratios = []
+    for ell in (2, 4, 6):
+        eng = FpFreeEngine(M, [(Q[0][0], Q[1][0])], lam, ell)
+        errs = []
+        for zz in (6j, 12j):
+            Gx = np.linalg.inv(zz * np.eye(D) - H)
+            g = eng.solve(np.array([zz]))[0]
+            errs.append(abs(eng.alg.tau(eng.alg.mul(eng.alg.gen(0), g)) - np.trace(Qd @ Gx) / D)
+                        + abs(eng.alg.tau(g) - np.trace(Gx) / D))
+        ratios.append(errs[0] / errs[1])
+    check("spiked C^2-valued resolvent: error ratio z=6i/12i above 2^(l+2), towards 2^(l+3)",
+          all(r > 2 ** (l + 2) for r, l in zip(ratios, (2, 4, 6))),
+          "ratios z=6i/12i " + " ".join(f"{r:.0f}" for r in ratios))
+
+    ex = FpExactRef(M)
+    betas = np.array([0.5, 2.0])
+    i = 0
+    Ax, Az = M.x[i:i + 1], M.z[i:i + 1]
+    errs = []
+    for ell in (2, 6):
+        eng = FpFreeEngine(M.without(i), [(Ax[0], Az[0])], M.c[i], ell)
+        fs = [(lambda zz, b=b: np.exp(-b * zz)) for b in betas]
+        Zc, _ = eng.one_point(fs, None, growth=lambda aa, bb: betas.max() * aa)
+        ZA, _ = eng.one_point(fs, eng.alg.gen(0), growth=lambda aa, bb: betas.max() * aa)
+        errs.append(np.abs((ZA / Zc).real - ex.thermal(betas, Ax, Az)).max())
+    check("<A>_beta for a term of H: l=6 closer to exact than l=2", errs[1] < errs[0], f"{errs[0]:.1e} -> {errs[1]:.1e}")
+
+    A = fp_single_pauli(n, 0, "Z")
+    tt = np.array([0.5, 1.0, 2.0])
+    rv = ex.toc(tt, 0.0, *A)
+    errs = []
+    for ell in (2, 4):
+        eng = FpFreeEngine(M, [(A[0][0], A[1][0])], 0.0, ell)
+        fsets = [[(lambda zz, t=t: np.exp(1j * zz * t)), (lambda zz, t=t: np.exp(-1j * zz * t))] for t in tt]
+        v, _ = eng.multipoint([eng.alg.gen(0)] * 2, fsets, lambda aa, bb: 4 * bb, 1e-10)
+        errs.append(np.abs(v - rv).max())
+    check("TOC (two-point contour): l=4 closer to exact than l=2", errs[1] < errs[0], f"{errs[0]:.1e} -> {errs[1]:.1e}")
+
+    B = fp_single_pauli(n, 0, "X")
+    tt = np.array([0.5, 1.0])
+    rv = ex.otoc(tt, 0.0, *A, *B)
+    errs = []
+    for ell in (2, 4):
+        eng = FpFreeEngine(M, [(A[0][0], A[1][0]), (B[0][0], B[1][0])], 0.0, ell)
+        fsets = [[(lambda zz, t=t: np.exp(1j * zz * t)), (lambda zz, t=t: np.exp(-1j * zz * t)),
+                  (lambda zz, t=t: np.exp(1j * zz * t)), (lambda zz, t=t: np.exp(-1j * zz * t))] for t in tt]
+        v, _ = eng.multipoint([eng.alg.gen(0), eng.alg.gen(1)] * 2, fsets, lambda aa, bb: 4 * bb, 1e-8)
+        errs.append(np.abs(v - rv).max())
+    check("OTOC (four-point contour, anticommuting A, B): l=4 closer than l=2", errs[1] < errs[0],
+          f"{errs[0]:.1e} -> {errs[1]:.1e}")
+
+    Ms = fp_sparse_pauli_model(10, 30, 7)
+    tsg = np.linspace(0, 2, 5)
+    exa = FpExactRef(Ms).amp(tsg)
+    sv, se = FpSparseRef(Ms, 8).amp(tsg)
+    zsc = np.max(np.abs(sv - exa) / np.maximum(se, 1e-12))
+    check("sparse typicality reference within 4 sigma of dense", zsc < 4, f"max z {zsc:.1f}")
+    try:
+        _, qv, qe, _ = FpQrackRef(Ms).amp(2.0, 0.5, 6)
+        zq = np.max(np.abs(qv - exa)[1:] / np.maximum(qe[1:], 1e-12))
+        check("PyQrack Hadamard test within 4 sigma of dense", zq < 4, f"max z {zq:.1f}")
+    except Exception as ex_:
+        check("PyQrack Hadamard test", False, f"skipped: {ex_}")
+
+    comp = fp_compression(Ms)
+    check("compressed register: GF(2) rank <= 2n, commutation rank even", comp["gf2_rank"] <= 2 * Ms.n and comp["comm_rank"] % 2 == 0,
+          str(comp))
+
+    Ns = 10
+    psis = [fp_majorana(Ns, aa) for aa in range(Ns)]
+    ok = True
+    for aa in range(Ns):
+        for bb in range(Ns):
+            ac = fp_pmul(psis[aa], psis[bb]).concat(fp_pmul(psis[bb], psis[aa])).compress()
+            want = 1.0 if aa == bb else 0.0
+            got = ac.c[0].real if len(ac) else 0.0
+            if abs(got - want) > 1e-12 or (len(ac) > 1):
+                ok = False
+    Msyk = fp_syk_model(Ns, 2, 0, dense=True)
+    var = np.sum(Msyk.c ** 2)
+    check("SYK: {psi_a, psi_b} = delta_ab, Hermitian quartic strings", ok, f"terms {Msyk.m}, tau(H^2) {var:.4f}")
+    Msg = fp_syk_model(12, 2, 3)
+    pss = SgSplit(12).H("L", sg_sparse_syk(12, 2, 3))
+    idx = np.arange(1 << Msg.n)
+    Hsg = np.zeros((1 << Msg.n, 1 << Msg.n), np.complex128)
+    for p in pss:
+        x, z, ny = sg_mask(p)
+        Hsg[idx ^ x, idx] += p.c * (1j ** ny) * (1 - 2 * sg_parity(idx, z))
+    e = np.abs(fp_dense_model(Msg) - Hsg).max()
+    check("syk: the sparse H_L is erepr stargate's (sg_sparse_syk, SgSplit L) for the same seed", e < 1e-12,
+          f"{e:.1e}, {Msg.m} terms")
+    nfail = sum(1 for r in results if not r[1])
+    print(f"# selftest: {len(results) - nfail} / {len(results)} passed")
+    fp_emit(a, dict(test="fp_selftest", results=[{"name": r[0], "ok": r[1], "detail": r[2]} for r in results]))
+    return 0 if nfail == 0 else 1
+
+
+# --- parser --------------------------------------------------------------------------------------
+
+def fp_make_parser():
+    P = argparse.ArgumentParser(prog="nighthawk_qrack.py erepr stargate fp", description=FP_DOC,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = P.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("budget", help="Table 1, quantum and state-vector costs, floor and crossover")
+    p.add_argument("--n", type=int, nargs="+", default=[18, 40, 80])
+    p.add_argument("--m", type=int, nargs="+", default=[80, 6400])
+    p.add_argument("--eps", type=float, nargs="+", default=[1e-3, 1e-6])
+    p.add_argument("--t", type=float, default=10.0)
+    p.add_argument("--beta", type=float, default=0.0)
+    p.add_argument("--delta", type=float, default=0.01)
+    p.add_argument("--C", type=float, default=0.5, help="constant in (C k / m)^(k/4); `cumulants` fits it")
+    p.add_argument("--A", type=float, default=1.0, help="state-vector prefactor per amplitude")
+    p.add_argument("--stargate", action="store_true", help="add the ER-GATE side registers")
+    p.add_argument("--stargate-N", type=int, nargs="+", default=[8, 12, 16, 20, 24, 28, 32])
+    p.add_argument("--stargate-k", type=int, nargs="+", default=[2, 4])
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_fp_budget)
+
+    p = sub.add_parser("cumulants", help="exact moments, free cumulants and their decay for one instance")
+    fp_add_model_args(p)
+    p.add_argument("--ell", type=int, default=8)
+    p.add_argument("--mc", type=int, default=0, help="also the Monte Carlo moment estimator with this many tuples")
+    p.set_defaults(fn=cmd_fp_cumulants)
+
+    p = sub.add_parser("loops", help="loop census and the compressed register")
+    fp_add_model_args(p)
+    p.add_argument("--max-len", type=int, default=6)
+    p.set_defaults(fn=cmd_fp_loops)
+
+    p = sub.add_parser("amp", help="spectral amplitude Tr e^{-iHt}, four-step algorithm per cutoff")
+    fp_add_model_args(p)
+    fp_add_ref_args(p)
+    p.add_argument("--ells", type=int, nargs="+", default=[2, 4, 6, 8])
+    p.add_argument("--t-max", type=float, default=100.0)
+    p.add_argument("--dt", type=float, default=0.25)
+    p.add_argument("--windows", type=lambda s: tuple(float(v) for v in s.split(":")), nargs="+",
+                   default=[(0, 5), (5, 10), (10, 40), (40, 100)], help="error windows lo:hi")
+    p.add_argument("--show", type=float, nargs="*", default=[5, 20, 40, 80])
+    p.set_defaults(fn=cmd_fp_amp)
+
+    p = sub.add_parser("thermal", help="Z(beta), log Z and <A>_beta for a term A of H")
+    fp_add_model_args(p)
+    fp_add_ref_args(p)
+    p.add_argument("--ells", type=int, nargs="+", default=[2, 4, 6])
+    p.add_argument("--betas", type=float, nargs="+", default=[0.5, 1, 2, 4, 8])
+    p.add_argument("--term", type=int, default=0, help="index of the term of H used as A")
+    p.set_defaults(fn=cmd_fp_thermal)
+
+    p = sub.add_parser("spiked", help="H + lambda Q: density of states, cusp, spectral amplitude")
+    fp_add_model_args(p)
+    fp_add_ref_args(p)
+    p.add_argument("--Q", default="random", help="spike: 'random' (fixed, independent of H), 'Z0', or a full label")
+    p.add_argument("--lams", type=float, nargs="+", default=[0.5, 1.0, 1.5])
+    p.add_argument("--ells", type=int, nargs="+", default=[2, 4, 6])
+    p.add_argument("--t-max", type=float, default=30.0)
+    p.add_argument("--dt", type=float, default=0.25)
+    p.add_argument("--NE", type=int, default=6001)
+    p.add_argument("--find-cusp", action="store_true", help="bisect the instance's transition point lambda_c per l")
+    p.add_argument("--windows", type=lambda s: tuple(float(v) for v in s.split(":")), nargs="+",
+                   default=[(0, 10), (10, 30)])
+    p.set_defaults(fn=cmd_fp_spiked)
+
+    p = sub.add_parser("toc", help="time-ordered correlator Tr(A(t) A rho_beta)")
+    fp_add_model_args(p)
+    fp_add_ref_args(p)
+    p.add_argument("--A", default="Z0")
+    p.add_argument("--beta", type=float, default=0.0)
+    p.add_argument("--ts", type=float, nargs="+", default=[0.5, 1, 2, 4, 8, 12])
+    p.add_argument("--ells", type=int, nargs="+", default=[2, 4, 6])
+    p.add_argument("--target", type=float, default=1e-10)
+    p.set_defaults(fn=cmd_fp_toc)
+
+    p = sub.add_parser("otoc", help="OTOC Tr(A(t) B A(t) B rho_beta) (virtual device scope)")
+    fp_add_model_args(p)
+    fp_add_ref_args(p)
+    p.add_argument("--A", default="Z0")
+    p.add_argument("--B", default="X0")
+    p.add_argument("--beta", type=float, default=0.0)
+    p.add_argument("--ts", type=float, nargs="+", default=[0.5, 1, 1.5, 2, 3])
+    p.add_argument("--ells", type=int, nargs="+", default=[2, 4])
+    p.add_argument("--target", type=float, default=1e-8)
+    p.set_defaults(fn=cmd_fp_otoc)
+
+    p = sub.add_parser("syk", help="the ER-GATE side Hamiltonian: q_eff, cumulants, free and q-Gaussian predictions")
+    p.add_argument("--Ns", type=int, nargs="+", default=[12, 16, 20, 24])
+    p.add_argument("--k", type=int, default=2)
+    p.add_argument("--dense", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seeds", type=int, default=3)
+    p.add_argument("--ell", type=int, default=8)
+    p.add_argument("--t-max", type=float, default=6.0)
+    p.add_argument("--dt", type=float, default=0.05)
+    p.add_argument("--windows", type=lambda s: tuple(float(v) for v in s.split(":")), nargs="+",
+                   default=[(0, 2), (2, 6)], help="error windows lo:hi")
+    fp_add_ref_args(p)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_fp_syk)
+
+    p = sub.add_parser("crossover", help="the small-precision regime: cumulants against state vector")
+    p.add_argument("--m", type=int, nargs="+", default=[16, 24, 32, 40, 48])
+    p.add_argument("--eps", type=float, nargs="+", default=[1e-3, 1e-6, 1e-9])
+    p.add_argument("--C", type=float, default=0.5)
+    p.add_argument("--measure-C", action="store_true", help="fit C from l=6 cumulants of each instance")
+    p.add_argument("--qrack", action="store_true", help="time one Trotter step of the Hadamard test on PyQrack")
+    p.add_argument("--max-qubits", type=int, default=24)
+    p.add_argument("--dt", type=float, default=0.1)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--gpu", action="store_true")
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_fp_crossover)
+
+    p = sub.add_parser("selftest", help="algebra, moments, inversion, every predictor against exact")
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_fp_selftest)
+    return P
+
+
+def fp_main(argv=None):
+    """`nighthawk_qrack.py erepr stargate fp ...`: the free-probability classical algorithm"""
+    a = fp_make_parser().parse_args(argv)
+    rc = a.fn(a)
+    return rc or 0
 
 
 # ================================================================== configuration lab (the `lab` command)

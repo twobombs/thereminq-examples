@@ -6,9 +6,9 @@ One script for every Nighthawk simulation in `devices/released/nighthawk`, plus 
 
 | | |
 |---|---|
-| Script | `nighthawk_qrack.py`, 21,061 lines |
+| Script | `nighthawk_qrack.py`, 23,357 lines |
 | Colab | [`nighthawk_qrack_colab.ipynb`](../../announced/nighthawk-r3/nighthawk_qrack_colab.ipynb) ([Open in Colab](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/devices/announced/nighthawk-r3/nighthawk_qrack_colab.ipynb)) |
-| Viewers | `nighthawk_graph.py` (the `dual-nighthawk` version plus view 29, `--poster` for `field run` records and `--ghz-poster` for GHZ per chiplet and `--lab-poster` for the configuration lab, sections 3.4, 3.5 and 3.7; views 30 to 34 and `--stargate-poster` for `erepr stargate`, section 3.15), `nighthawk_3dgraph.py` (unchanged) |
+| Viewers | `nighthawk_graph.py` (the `dual-nighthawk` version plus view 29, `--poster` for `field run` records and `--ghz-poster` for GHZ per chiplet and `--lab-poster` for the configuration lab, sections 3.4, 3.5 and 3.7; views 30 to 34 and `--stargate-poster` for `erepr stargate`, section 3.15), `nighthawk-stargate-qrack.py` (the same viewer plus views 35 to 39 for `erepr stargate fp`, section 3.16), `nighthawk_3dgraph.py` (unchanged) |
 | Entry point | `nighthawk_qrack.py` only. The per-folder scripts and their forwarding wrappers (`nighthawk_ghz.py`, `nighthawk_cloverfield.py`, `nighthawk_erepr.py`) are no longer used and can be deleted |
 | Data | [`BlueQubitDev/rcs-nighthawk`](https://github.com/BlueQubitDev/rcs-nighthawk) next to the script, `--repo`, or `$NIGHTHAWK_REPO` |
 | Simulator | PyQrack: `QrackSimulator`, `QrackAceBackend`, `QrackBridge` |
@@ -39,10 +39,10 @@ Every command is `python3 nighthawk_qrack.py [GROUP] COMMAND ...`; each group ha
 | main | `verify` `selftest` `hwxeb` `run` `aceplan` `layoutsearch` `danmodel` `hamming` `shor9` `bridgebench` `seamgap` |
 | `ghz` | `chip` `tiles` `stack` `sweep` `probe` `stackmap` `shor` `shormap` `shoralg` `dual` `dualmap` `dualplot` `plot` `selftest` |
 | `field` | `plan` `run` `linksearch` `layoutsearch` `selftest` |
-| `erepr` | `derive` `plan` `run` `ds` `pairs` `table` `aceprobe` `selftest`; `stargate` (`budget` `run` `otoc` `selftest`, section 3.15) |
+| `erepr` | `derive` `plan` `run` `ds` `pairs` `table` `aceprobe` `selftest`; `stargate` (`budget` `run` `otoc` `selftest`, section 3.15); `stargate fp` (`budget` `cumulants` `loops` `amp` `thermal` `spiked` `toc` `otoc` `syk` `crossover` `selftest`, section 3.16) |
 | `lab` | `--exp` `--fieldplan` `--shor` `--rounds` `--bell` `--selftest` |
 
-`-h` works per group (`ghz -h`, `field -h`, `erepr -h`, `erepr stargate -h`) and per command.
+`-h` works per group (`ghz -h`, `field -h`, `erepr -h`, `erepr stargate -h`, `erepr stargate fp -h`) and per command.
 
 ## 3. Nighthawk fields: r3 and the six-chiplet model
 
@@ -763,6 +763,43 @@ python3 nighthawk_qrack.py erepr stargate run --N 20 --k 2 --seeds 20 --trotter-
 python3 nighthawk_qrack.py erepr stargate otoc --N 12 --k 2 --seeds 3 --pairs 6 --out erepr/stargate/otoc.jsonl
 ```
 
+### 3.16 The free-probability classical algorithm: `erepr stargate fp`
+
+Ding, King and Schuster (arXiv:2611.33128) compute the spectral amplitude, partition function, thermal values, TOCs and OTOCs of sparse random Pauli Hamiltonians classically in (1/eps)^(2+o(1)), the quantum simulation's own scaling. The `fp` group carries every option of the paper for this device and runs its `syk` command on the device's own H_L (`sg_sparse_syk`, `SgSplit`, same seeds as `run`). Reference document: [`README-freeprob.md`](README-freeprob.md).
+
+| Command | Does |
+|---|---|
+| `budget --stargate` | Table 1, quantum and state-vector costs, error floor and theorem conditions, with the H_L sizes of `erepr stargate budget` |
+| `cumulants`, `loops` | exact moments, free cumulants and their decay; loop census and the compressed register |
+| `amp`, `thermal` | spectral amplitude, log Z(beta), <A>_beta per cutoff l |
+| `spiked` | H + lambda Q, the instance's transition lambda_c and its cube-root cusp |
+| `toc`, `otoc` | two- and four-point resolvents on a contour (OTOC kept inside `devices/virtual`) |
+| `syk` | the device's H_L: q_eff, cumulants, free and q-Gaussian (double-scaled SYK) predictions |
+| `crossover` | the small-precision regime against state vector on PyQrack (`sg_sim`) |
+| `selftest` | 16 checks against dense matrices, sparse typicality, PyQrack and `SgSplit` |
+
+| View (`nighthawk-stargate-qrack.py --stargate FILE`) | Shows |
+|---|---|
+| 35 stargate fp: amplitude per cutoff | instance fluctuation and error per l against t |
+| 36 stargate fp: free cumulants | \|kappa_k\| against k, Pauli model and H_L |
+| 37 stargate fp: spiked density | densities per lambda, lambda_c and the cusp exponent |
+| 38 stargate fp: TOC / OTOC | each l against the reference |
+| 39 stargate fp: H_L predictors | q_eff and predictor errors against N |
+
+| Finding | Numbers |
+|---|---|
+| The algorithm reproduces the paper inside t = o(n / log n) | n = 12, m = 80, t <= 5: error 0.010, 0.002, 7.4e-04, 1.7e-04 for l = 2, 4, 6, 8 |
+| Thermal values and correlators follow | <A>_beta error at beta = 8: 4.8e-03 (l = 2) to 7.0e-05 (l = 6); OTOC at t = 0.5: -0.54910 (l = 4) against -0.54915 exact |
+| The device's H_L is outside Theorem 1 | m = 4n terms against m = Omega(n^3); \|kappa_6\| 0.05 to 0.40 on the device's instances; late-time errors 0.005 to 0.095 by N and predictor |
+| Below the floor only state vector is known | floor e^(-m / (4 e C)); c = 0.265 at C = 0.5, against the paper's 1/4 threshold for a polynomial quantum advantage |
+
+```bash
+python3 nighthawk_qrack.py erepr stargate fp selftest
+python3 nighthawk_qrack.py erepr stargate fp budget --stargate
+python3 nighthawk_qrack.py erepr stargate fp syk --Ns 12 16 20 24 --k 2 --seeds 3 --out fp/syk.jsonl
+python3 nighthawk-stargate-qrack.py --stargate fp/*.jsonl --figs 35-39 --save fp/plots
+```
+
 ## 4. Names inside the script
 
 The merged commands keep their functions under prefixed names, for code that imports `nighthawk_qrack`:
@@ -772,6 +809,7 @@ The merged commands keep their functions under prefixed names, for code that imp
 | `field` | `field_main`, `cmd_field_run`, `cmd_field_plan`, `cmd_field_selftest`, `field_cfg_tag`, `field_summarize` |
 | `erepr` | `erepr_main`, `cmd_erepr_run`, `cmd_erepr_plan`, `cmd_erepr_selftest`, `ER_I2`, `er_circuit_couplers`, `er_run_loom`, `er_build_field`, `er_start_chips` |
 | `erepr stargate` | `sg_main`, `cmd_sg_budget`, `cmd_sg_run`, `cmd_sg_otoc`, `cmd_sg_selftest`, `SG_SPEC`, `SgSplit`, `SgDevice`, `sg_sim`, `sg_sparse_syk`, `sg_trotter_r`, `sg_otoc`, `sg_budget_row` |
+| `erepr stargate fp` | `fp_main`, `FP_DOC`, `cmd_fp_*` (one per command), `FpPauliSum`, `FpModel`, `FpFreeEngine`, `FpBAlg`, `FpRTransform`, `FpExactRef`, `FpSparseRef`, `FpQrackRef`, `fp_moments_exact`, `fp_free_cumulants`, `fp_fock_amp`, `fp_syk_model`, `fp_budget_row` |
 | `ghz` | `ghz_main`, `ghz_make_parser`, `cmd_ghz_selftest` |
 | `lab` | `lab_main` and the `lab_` / `Lab` names |
 
@@ -808,6 +846,7 @@ Run on CPU (OpenCL hidden), Python 3.13, PyQrack 2.30.6 from pip, Qiskit 2.6.2, 
 | `lab --selftest` | 10 / 10 |
 | `erepr selftest` | all, 7 s |
 | `erepr stargate selftest` | 13 / 13, 2 s (PyQrack-cpu 2.32.0, Qiskit not needed) |
+| `erepr stargate fp selftest` | 16 / 16, 44 s (pyqrack-cpu 2.32.0, 2 cores) |
 | `field plan --device clover6` | 720 qubits, 64 l-couplers, every chiplet fits one 8 GB die (below) |
 
 ### 6.1 PyQrack 2.30 and `QrackBridge`
@@ -851,6 +890,7 @@ python3 nighthawk_qrack.py field selftest
 python3 nighthawk_qrack.py erepr selftest
 python3 nighthawk_qrack.py erepr stargate selftest
 python3 nighthawk_qrack.py field plan --device clover6
+python3 nighthawk_qrack.py erepr stargate fp selftest
 ```
 
 `field plan --device clover6` lists every l-coupler and how many facing pairs were skipped for lack of ghost room; with `--loom mean` none are skipped.

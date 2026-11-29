@@ -81,6 +81,15 @@ Figures (one window each; --save writes PNGs too):
  34  stargate topology of one run record (--sg-model, --sg-N, --sg-seed): chip A (Q, P, L) over chip B (R), each
      qubit by role and Pauli load, every coupled pair by CX count and class (inside L, inside R, across L|R, message),
      the qubits every V term holds; the interaction hypergraph on the Majoranas; CX per coupler class
+ 35  stargate fp amp (nighthawk_qrack.py erepr stargate fp amp): the instance's fluctuation about the semicircle,
+     reference and each cutoff l, and |Z_pred - Z_ref| per l against t, with the reference's standard error
+ 36  stargate fp cumulants: |kappa_k| against k for every fp_cumulants record with its fitted (C k / m)^(k/4), and
+     the device's H_L (fp_syk records) by N
+ 37  stargate fp spiked: density of states of H + lambda Q per lambda (highest l), the cusp point lambda_c and the
+     exponent of rho near E = 0 per l (fp_spiked_cusp)
+ 38  stargate fp toc / otoc: every fp_toc and fp_otoc record, each cutoff l against the reference over t
+ 39  stargate fp syk: H_L of the device against N: q_eff per seed, and the error of each predictor (semicircle, free
+     cumulants, q-Gaussian tail, free tail) per window, median over seeds
 
 Poster (--poster FILE): the cloverfield on one page (24 x 16.5 in): view 29 plus stat tiles, the per-chip signal per
 depth, the links per facing chip pair and, for a mean or sample loom run, the ghost-loom plan of the same chips (its
@@ -175,6 +184,7 @@ Usage
           --ghz-base layer1a.jsonl --field-device clover6               # GHZ on every chiplet
   python3 nighthawk_graph.py --grid3d nighthawk_3d --three node_modules/three --serve   # the same, offline
   python3 nighthawk_graph.py --stargate erepr/stargate/n12k2.jsonl --figs 30-34 --save plots   # the stargate views
+  python3 nighthawk-stargate-qrack.py --stargate fp/*.jsonl --figs 35-39 --save plots   # the free-probability views
   python3 nighthawk_graph.py --stargate-poster stargate.png --stargate erepr/stargate/sg_*.jsonl  # the ER-GATE poster
 Without a display (no DISPLAY / WAYLAND_DISPLAY) it writes PNGs to ./nighthawk_plots.
 """
@@ -7028,6 +7038,180 @@ def fig_sg_poster(store, notes=(), dpi=150, vram_gb=8.0):
     return fig
 
 
+# ------------------------------------------------------------------ stargate fp (erepr stargate fp: arXiv:2611.33128)
+FPV_TESTS = ("fp_amp", "fp_cumulants", "fp_spiked", "fp_spiked_cusp", "fp_toc", "fp_otoc", "fp_syk", "fp_budget",
+             "fp_crossover", "fp_thermal", "fp_loops")
+
+
+def _fpv_arr(v):
+    """complex arrays are stored as {"re": [...], "im": [...]}"""
+    if isinstance(v, dict) and "re" in v:
+        return np.array(v["re"]) + 1j * np.array(v["im"])
+    return np.array(v) if v is not None else None
+
+
+def _fpv_latest(recs):
+    return sorted(recs, key=lambda r: str(r.get("when", "")))
+
+
+def fig_fpv_amp(plt, store):
+    """35: the spectral amplitude of the latest fp_amp record with a reference"""
+    rs = [r for r in _fpv_latest(store.fp["fp_amp"]) if r.get("ref_val") is not None]
+    if not rs:
+        return None
+    r = rs[-1]
+    t = np.array(r["t"])
+    ref = _fpv_arr(r["ref_val"])
+    sc = _fpv_arr(r["semicircle"])
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, 4.8))
+    a1.plot(t, (ref - sc).real * 1e3, color=FP_INK, lw=1.3, label=f"reference ({r.get('ref')}) - semicircle")
+    for i, l in enumerate(r["ells"]):
+        p = _fpv_arr(r["pred"][str(l)])
+        a1.plot(t, (p - sc).real * 1e3, color=f"C{i}", lw=0.9, label=f"l = {l}")
+        a2.semilogy(t, np.abs(p - ref) + 1e-14, color=f"C{i}", lw=0.9, label=f"l = {l}")
+    a2.semilogy(t, np.abs(sc - ref) + 1e-14, ":", color=FP_INK, lw=0.9, label="semicircle")
+    err = np.array(r.get("ref_err") or [])
+    if err.size and np.any(err > 0):
+        a2.semilogy(t, err + 1e-14, color=FP_MUTED, lw=0.8, label="reference standard error")
+    w = r["n"] / max(1.0, math.log(r["n"]))
+    for ax in (a1, a2):
+        ax.axvspan(0, w, color=FP_TILE, zorder=0)
+    _sg_axes(a1, f"instance fluctuation, n = {r['n']}, m = {r['m']}, seed {r.get('seed')}; shaded t < n / log n",
+             "t", "10^3 (Re Z(t) - semicircle)")
+    _sg_axes(a2, f"|Z_pred - Z_ref| per cutoff l; finite-register floor 2^(-n/2) = {2 ** (-r['n'] / 2):.1e}", "t",
+             "error")
+    a2.axhline(2 ** (-r["n"] / 2), color="#d62728", lw=0.8, ls="--")
+    a1.legend(fontsize=7, frameon=False)
+    a2.legend(fontsize=7, frameon=False, ncol=2)
+    fig.suptitle("35  stargate fp amp: spectral amplitude Tr e^{-iHt} by the four-step algorithm (arXiv:2611.33128)",
+                 fontsize=10)
+    fig.subplots_adjust(left=0.06, right=0.99, top=0.86, bottom=0.12, wspace=0.22)
+    return fig
+
+
+def fig_fpv_cumulants(plt, store):
+    """36: free cumulant decay, sparse Pauli instances and the device's H_L"""
+    cs, ys = store.fp["fp_cumulants"], store.fp["fp_syk"]
+    if not cs and not ys:
+        return None
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8))
+    for i, r in enumerate(_fpv_latest(cs)[-8:]):
+        kap = np.array(r["kappa"])
+        ks = np.arange(4, len(kap), 2)
+        a1.semilogy(ks, np.abs(kap[ks]) + 1e-12, "-o", color=f"C{i}", ms=4,
+                    label=f"n = {r['n']}, m = {r['m']}, seed {r['seed']}, C = {r['C']:.2f}")
+        a1.semilogy(ks, (r["C"] * ks / r["m"]) ** (ks / 4), "--", color=f"C{i}", lw=0.7)
+    _sg_axes(a1, "sparse Pauli model: |kappa_k| (dashed: (C k / m)^(k/4))", "k", "|kappa_k|")
+    if cs:
+        a1.legend(fontsize=7, frameon=False)
+    byN = defaultdict(list)
+    for r in ys:
+        byN[(r["N"], bool(r.get("dense")))].append(r)
+    for i, ((N, dense), rs) in enumerate(sorted(byN.items())):
+        for j, r in enumerate(rs):
+            kap = np.array(r["kappa"])
+            ks = np.arange(4, len(kap), 2)
+            a2.semilogy(ks, np.abs(kap[ks]) + 1e-12, "-o" if not dense else "--s", color=f"C{i}", ms=3, lw=0.8,
+                        label=f"N = {N} {'dense' if dense else 'sparse'}" if j == 0 else None)
+    _sg_axes(a2, "ER-GATE H_L (unit variance): |kappa_k| per seed", "k", "|kappa_k|")
+    if ys:
+        a2.legend(fontsize=7, frameon=False)
+    fig.suptitle("36  stargate fp cumulants: decay of the free cumulants", fontsize=10)
+    fig.subplots_adjust(left=0.07, right=0.99, top=0.86, bottom=0.12, wspace=0.22)
+    return fig
+
+
+def fig_fpv_spiked(plt, store):
+    """37: density of states of the spiked model per lambda, and the cusp point"""
+    sp = store.fp["fp_spiked"]
+    if not sp:
+        return None
+    best = {}
+    for r in _fpv_latest(sp):
+        if r["lam"] not in best or r["ell"] >= best[r["lam"]]["ell"]:
+            best[r["lam"]] = r
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8), gridspec_kw=dict(width_ratios=[1.6, 1]))
+    for i, (lam, r) in enumerate(sorted(best.items())):
+        a1.plot(r["E"], r["rho"], color=f"C{i}", lw=1.1, label=f"lambda = {lam:g} (l = {r['ell']})")
+    r0 = list(best.values())[-1]
+    _sg_axes(a1, f"H + lambda Q, n = {r0['n']}, m = {r0['m']}, colours against Q {r0.get('counts')}", "E",
+             "density of states")
+    a1.legend(fontsize=8, frameon=False)
+    cusp = _fpv_latest(store.fp["fp_spiked_cusp"])
+    if cusp:
+        ells = [r["ell"] for r in cusp]
+        a2.plot(ells, [r["lambda_c"] for r in cusp], "-o", color=SG_OPEN, label="lambda_c")
+        tw = a2.twinx()
+        tw.plot(ells, [r["slope"] for r in cusp], "-s", color=SG_CLOSED, label="exponent of rho at E = 0")
+        tw.axhline(1 / 3, color=SG_CLOSED, lw=0.8, ls="--")
+        tw.set_ylabel("exponent (dashed: 1/3)", fontsize=8)
+        tw.tick_params(labelsize=7)
+        a2.axhline(1.0, color=SG_OPEN, lw=0.8, ls="--")
+        h1, l1 = a2.get_legend_handles_labels()
+        h2, l2 = tw.get_legend_handles_labels()
+        a2.legend(h1 + h2, l1 + l2, fontsize=7, frameon=False, loc="lower right")
+    _sg_axes(a2, "the instance's transition (dashed: GUE limit lambda_c = 1)", "cutoff l", "lambda_c")
+    fig.suptitle("37  stargate fp spiked: Theorem 2, the spiked Pauli model", fontsize=10)
+    fig.subplots_adjust(left=0.06, right=0.95, top=0.86, bottom=0.12, wspace=0.3)
+    return fig
+
+
+def fig_fpv_corr(plt, store):
+    """38: TOC and OTOC records, each cutoff against the reference"""
+    rs = _fpv_latest(store.fp["fp_toc"])[-2:] + _fpv_latest(store.fp["fp_otoc"])[-3:]
+    if not rs:
+        return None
+    fig, axes = plt.subplots(1, len(rs), figsize=(4.6 * len(rs) + 0.6, 4.4), squeeze=False)
+    for ax, r in zip(axes[0], rs):
+        t = np.array(r["t"])
+        for i, (l, p) in enumerate(sorted(r["pred"].items(), key=lambda kv: int(kv[0]))):
+            ax.plot(t, _fpv_arr(p).real, "-o", color=f"C{i}", ms=3, lw=0.9, label=f"l = {l}")
+        if r.get("ref_val") is not None:
+            ax.plot(t, _fpv_arr(r["ref_val"]).real, "k--x", ms=5, lw=0.9, label=f"reference ({r.get('ref')})")
+        kind = "OTOC" if r["test"] == "fp_otoc" else "TOC"
+        ops = f"A = {r.get('A')}" + (f", B = {r.get('B')} ({'anti' if r.get('anticommuting') else ''}commuting)"
+                                    if kind == "OTOC" else "")
+        ax.set_yscale("symlog", linthresh=1e-3)
+        _sg_axes(ax, f"{kind}, n = {r['n']}, m = {r['m']}, beta = {r.get('beta')}\n{ops}", "t", "Re")
+        ax.legend(fontsize=7, frameon=False)
+    fig.suptitle("38  stargate fp toc / otoc: two- and four-point resolvents (OTOC inside devices/virtual only)",
+                 fontsize=10)
+    fig.subplots_adjust(left=0.06, right=0.99, top=0.8, bottom=0.13, wspace=0.3)
+    return fig
+
+
+def fig_fpv_syk(plt, store):
+    """39: the device's H_L against N: q_eff and the predictors' errors"""
+    ys = store.fp["fp_syk"]
+    if not ys:
+        return None
+    labs = ("semicircle", "free cumulants", "q-Gaussian tail", "free tail")
+    nw = max(len(r["errors"][labs[0]]) for r in ys if r.get("errors"))
+    fig, axes = plt.subplots(1, 1 + nw, figsize=(4.8 * (1 + nw), 4.4), squeeze=False)
+    ax0 = axes[0][0]
+    for dense, mk in ((False, "o"), (True, "s")):
+        sel = [r for r in ys if bool(r.get("dense")) == dense]
+        if sel:
+            ax0.plot([r["N"] for r in sel], [r["q_eff"] for r in sel], mk, color=FP_INK if not dense else FP_MUTED,
+                     label="sparse (device)" if not dense else "dense")
+    ax0.axhline(0, color=SG_OPEN, lw=0.8, ls="--")
+    _sg_axes(ax0, "q_eff = tau(H^4) - 2 (dashed: free point)", "N per side", "q_eff")
+    ax0.legend(fontsize=7, frameon=False)
+    sp = [r for r in ys if not r.get("dense") and r.get("errors")]
+    Ns = sorted({r["N"] for r in sp})
+    for w in range(nw):
+        ax = axes[0][1 + w]
+        for i, lab in enumerate(labs):
+            med = [np.median([r["errors"][lab][w] for r in sp if r["N"] == N]) for N in Ns]
+            ax.semilogy(Ns, med, "-o", color=f"C{i}", ms=4, label=lab)
+        lo, hi = (sp[0].get("windows") or [[0, 0]] * nw)[w]
+        _sg_axes(ax, f"sparse H_L: max |Z_pred - Z_ref|, t in [{lo:g}, {hi:g}], median", "N per side", "error")
+        ax.legend(fontsize=7, frameon=False)
+    fig.suptitle("39  stargate fp syk: the ER-GATE side Hamiltonian against the paper's regime", fontsize=10)
+    fig.subplots_adjust(left=0.06, right=0.99, top=0.84, bottom=0.13, wspace=0.3)
+    return fig
+
+
 class FigFactory:
     """The slice of pyplot the builders use, returning standalone Figures: they embed in
     the Tk viewer or save as PNG without pyplot ever opening a window."""
@@ -7080,8 +7264,15 @@ VIEWS = [
     ("32 stargate: OTOC decay", "sgo"),
     ("33 stargate: resource budget", "sgb"),
     ("34 stargate: topology", "sgt"),
+    ("35 stargate fp: amplitude per cutoff", "fpa"),
+    ("36 stargate fp: free cumulants", "fpk"),
+    ("37 stargate fp: spiked density", "fps"),
+    ("38 stargate fp: TOC / OTOC", "fpc"),
+    ("39 stargate fp: H_L predictors", "fpy"),
 ]
-SG_VIEWS = {"sgi": fig_sg_ipt, "sgn": fig_sg_scaling, "sgo": fig_sg_otoc, "sgb": fig_sg_budget, "sgt": fig_sg_topology}
+SG_VIEWS = {"sgi": fig_sg_ipt, "sgn": fig_sg_scaling, "sgo": fig_sg_otoc, "sgb": fig_sg_budget, "sgt": fig_sg_topology,
+            "fpa": fig_fpv_amp, "fpk": fig_fpv_cumulants, "fps": fig_fpv_spiked, "fpc": fig_fpv_corr,
+            "fpy": fig_fpv_syk}
 SHOR_VIEWS = {"shz", "shd", "shu", "shg"}
 GHZ_VIEWS = {"ghm": fig_ghz_map, "ghl": fig_ghz_modes, "ghx": fig_ghz_exact, "ghc": fig_ghz_chip}
 ENGINE_VIEWS = {"brc": fig_bridge_capacity, "shb": fig_shor_bridge, "dua": fig_dual, "dum": fig_dual_map,
@@ -7121,6 +7312,9 @@ class Store:
                                                                      r.get("k"), r.get("beta"), r.get("seed"),
                                                                      r.get("i"), r.get("j")))
         self.sg_budget = read_tests(files, "stargate_budget", lambda r: (r.get("when"), r.get("N"), r.get("k")))
+        self.fp = {t: read_tests(files, t, lambda r: (r.get("when"), r.get("n"), r.get("m"), r.get("N"), r.get("seed"),
+                                                     r.get("lam"), r.get("ell"), r.get("A"), r.get("B"), r.get("eps")))
+                   for t in FPV_TESTS}
         self.shor = read_shor(files)
         self.shor_maps = read_shor(files, "shor9_map")
         self.ghz = read_ghz(files)
@@ -7154,6 +7348,7 @@ class Store:
                 f"{len(self.dual_map)}; shor_alg circuits: {len(self.shor_alg)}"
                 f"; stargate runs / otoc pairs / budget rows: {len(self.sg_runs)} / {len(self.sg_otoc)} / "
                 f"{len(self.sg_budget)}"
+                f"; stargate fp records: {sum(len(v) for v in self.fp.values())}"
                 f"; read {self.stamp}")
 
     def mirror_sizes(self, cfg):
