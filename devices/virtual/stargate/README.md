@@ -1,6 +1,6 @@
 # The virtual ER-GATE device: `erepr stargate`
 
-The ER=EPR "Stargate" of the *Formal Systems Requirements Specification, Virtual ER=EPR Holographic Stargate Device* (ER-GATE) on the Nighthawk tools: its Tier-1 costs and requirements (`erepr stargate`, section 3) and the free-probability classical algorithm of arXiv:2611.33128 on the same Hamiltonians (`erepr stargate fp`, section 4).
+The ER=EPR "Stargate" of the *Formal Systems Requirements Specification, Virtual ER=EPR Holographic Stargate Device* (ER-GATE) on the Nighthawk tools: its Tier-1 costs and requirements (`erepr stargate`, section 3) and the free-probability classical algorithm of Ding, King and Schuster [[13]](#ref-13) on the same Hamiltonians (`erepr stargate fp`, section 4). The device is the traversable-wormhole protocol [[1]](#ref-1) [[2]](#ref-2) [[3]](#ref-3) with a sparse SYK Hamiltonian [[9]](#ref-9); section 7 lists every reference.
 
 | | |
 |---|---|
@@ -36,10 +36,10 @@ A conceptual device that does not exist: the ER=EPR "Stargate" of the *Formal Sy
 
 | | |
 |---|---|
-| Model | sparse q = 4 SYK, k N hyperedges on a 4k-regular hypergraph, variance scaled to dense SYK's Tr H² (`--model syk`); `erepr`'s Model 1 (`--model model1`) |
+| Model | sparse q = 4 SYK [[9]](#ref-9) (SYK [[7]](#ref-7) [[8]](#ref-8)), k N hyperedges on a 4k-regular hypergraph, variance scaled to dense SYK's Tr H² (`--model syk`); `erepr`'s Model 1, the learned Hamiltonian of [[3]](#ref-3) (`--model model1`) |
 | Encoding | `erepr`'s split Jordan-Wigner for any even N (`SgSplit`): L on qubits 0 to N/2 - 1, R on N/2 to N - 1 with the L parity in its strings, P = N, Q = N + 1 |
 | Coupling | V = (i / qN) Σ ψ_L^j ψ_R^j, q = 4; all N Majoranas (Model 1: 7, qN = 40) |
-| Protocol | as `erepr`: e^{+iH_L t₀}, swap(Q, L0), e^{-iH_L t₀}, e^{iμV}, e^{-iH_R t₁}; second-order Trotter |
+| Protocol | as `erepr`: e^{+iH_L t₀}, swap(Q, L0), e^{-iH_L t₀}, e^{iμV}, e^{-iH_R t₁}; second-order Trotter. Wormhole teleportation [[2]](#ref-2) [[3]](#ref-3); its reading as operator-size teleportation [[6]](#ref-6) and the exchange on Model 1 [[4]](#ref-4) [[5]](#ref-5) |
 | On QrackSimulator | \|I⟩ by `measure_pauli` on the N strings 2iψ_L^j ψ_R^j and a ψ_L^j correction where the outcome is +1; the protocol as native Pauli exponentials (`--gates exp`) or compiled CNOT ladders (`--gates ladder`); 16 correlators by `pauli_expectation`; OTOCs by a Hadamard test on one ancilla |
 | Outside Qrack | e^{-βH_L/2} on \|I⟩ (non-unitary: sparse `expm_multiply` on the L index, then `in_ket`; every run clones that simulator); ρ_PT arithmetic (`metrics`) |
 | Trotter steps | per seed, smallest r with (4/3)·\|ψ_r - ψ_2r\| ≤ ε_U / 3 on the final protocol state at t = 2.8 (phase-free distance) |
@@ -144,16 +144,16 @@ python3 nighthawk_qrack.py erepr stargate otoc --N 12 --k 2 --seeds 3 --pairs 6 
 
 ## 4. The free-probability classical algorithm: `erepr stargate fp`
 
-Ding, King and Schuster (arXiv:2611.33128) compute the spectral amplitude, partition function, thermal values, TOCs and OTOCs of sparse random Pauli Hamiltonians classically in (1/eps)^(2+o(1)), the quantum simulation's own scaling. The `fp` group carries every option of the paper for this device and runs its `syk` command on the device's own H_L (`sg_sparse_syk`, `SgSplit`, same seeds as `run`). Reference document: [`README-freeprob.md`](README-freeprob.md).
+Ding, King and Schuster [[13]](#ref-13) compute the spectral amplitude, partition function, thermal values, TOCs and OTOCs of sparse random Pauli Hamiltonians classically in (1/eps)^(2+o(1)), the quantum simulation's own scaling, on the sparse Pauli model proposed for average-case quantum advantage [[14]](#ref-14). The `fp` group carries every option of the paper for this device and runs its `syk` command on the device's own H_L (`sg_sparse_syk`, `SgSplit`, same seeds as `run`). Reference document: [`README-freeprob.md`](README-freeprob.md).
 
 | Command | Does |
 |---|---|
-| `budget --stargate` | Table 1, quantum and state-vector costs, error floor and theorem conditions, with the H_L sizes of `erepr stargate budget` |
-| `cumulants`, `loops` | exact moments, free cumulants and their decay; loop census and the compressed register |
+| `budget --stargate` | Table 1, quantum (qubitization [[15]](#ref-15)) and state-vector costs, error floor and theorem conditions, with the H_L sizes of `erepr stargate budget` |
+| `cumulants`, `loops` | exact moments, free cumulants and their decay; loop census and the compressed register [[16]](#ref-16) |
 | `amp`, `thermal` | spectral amplitude, log Z(beta), <A>_beta per cutoff l |
 | `spiked` | H + lambda Q, the instance's transition lambda_c and its cube-root cusp |
-| `toc`, `otoc` | two- and four-point resolvents on a contour (OTOC kept inside `devices/virtual`) |
-| `syk` | the device's H_L: q_eff, cumulants, free and q-Gaussian (double-scaled SYK) predictions |
+| `toc`, `otoc` | two- and four-point resolvents on a contour (OTOC kept inside `devices/virtual`); other classical OTOC algorithms [[19]](#ref-19) [[20]](#ref-20) [[21]](#ref-21), the OTOC experiment they address [[22]](#ref-22) |
+| `syk` | the device's H_L: q_eff, cumulants, free and q-Gaussian (double-scaled SYK [[11]](#ref-11) [[12]](#ref-12) [[10]](#ref-10)) predictions; other classical SYK algorithms [[17]](#ref-17) [[18]](#ref-18) |
 | `crossover` | the small-precision regime against state vector on PyQrack (`sg_sim`) |
 | `selftest` | 16 checks against dense matrices, sparse typicality, PyQrack and `SgSplit` |
 
@@ -194,3 +194,59 @@ python3 nighthawk_qrack.py erepr stargate fp selftest
 python3 nighthawk_qrack.py erepr stargate budget --N 8 12 16 20 24 28 32 --k 2 4
 python3 nighthawk_qrack.py erepr stargate fp budget --stargate
 ```
+
+## 7. References
+
+Every arXiv identifier, title and author list below was checked against the arXiv API (export.arxiv.org) on 29 Nov 2026; journals are the ones arXiv records (journal reference or DOI). A title search finds no arXiv version of [3], so its DOI is given (checked to resolve to the Nature article).
+
+### 7.1 ER=EPR and traversable wormholes
+
+<a id="ref-1"></a>[1] J. Maldacena, L. Susskind, *Cool horizons for entangled black holes*, Fortsch. Phys. (2013). [arXiv:1306.0533](https://arxiv.org/abs/1306.0533)
+
+<a id="ref-2"></a>[2] P. Gao, D. L. Jafferis, A. C. Wall, *Traversable wormholes via a double trace deformation*, JHEP 12 (2017) 151. [arXiv:1608.05687](https://arxiv.org/abs/1608.05687)
+
+<a id="ref-3"></a>[3] D. Jafferis, A. Zlokapa, J. D. Lykken, D. K. Kolchmeyer, S. I. Davis, N. Lauk, H. Neven, M. Spiropulu, *Traversable wormhole dynamics on a quantum processor*, Nature 612, 51 (2022). [doi:10.1038/s41586-022-05424-3](https://doi.org/10.1038/s41586-022-05424-3)
+
+<a id="ref-4"></a>[4] B. Kobrin, T. Schuster, N. Y. Yao, *Comment on "Traversable wormhole dynamics on a quantum processor"* (2023). [arXiv:2302.07897](https://arxiv.org/abs/2302.07897)
+
+<a id="ref-5"></a>[5] D. Jafferis, A. Zlokapa, J. D. Lykken, D. K. Kolchmeyer, S. I. Davis, N. Lauk, H. Neven, M. Spiropulu, *Comment on "Comment on 'Traversable wormhole dynamics on a quantum processor'"* (2023). [arXiv:2303.15423](https://arxiv.org/abs/2303.15423)
+
+<a id="ref-6"></a>[6] T. Schuster, B. Kobrin, P. Gao, I. Cong, E. T. Khabiboulline, N. M. Linke, M. D. Lukin, C. Monroe et al., *Many-body quantum teleportation via operator spreading in the traversable wormhole protocol*, Phys. Rev. X 12, 031013 (2022). [arXiv:2102.00010](https://arxiv.org/abs/2102.00010)
+
+### 7.2 SYK, sparse SYK, double-scaled SYK
+
+<a id="ref-7"></a>[7] S. Sachdev, J. Ye, *Gapless spin-fluid ground state in a random quantum Heisenberg magnet*, Phys. Rev. Lett. 70, 3339 (1993). [arXiv:cond-mat/9212030](https://arxiv.org/abs/cond-mat/9212030)
+
+<a id="ref-8"></a>[8] J. Maldacena, D. Stanford, *Comments on the Sachdev-Ye-Kitaev model*, Phys. Rev. D 94, 106002 (2016). [arXiv:1604.07818](https://arxiv.org/abs/1604.07818)
+
+<a id="ref-9"></a>[9] S. Xu, L. Susskind, Y. Su, B. Swingle, *A sparse model of quantum holography* (2020). [arXiv:2008.02303](https://arxiv.org/abs/2008.02303)
+
+<a id="ref-10"></a>[10] V. Narovlansky, H. Verlinde, *Double-scaled SYK and de Sitter holography* (2023). [arXiv:2310.16994](https://arxiv.org/abs/2310.16994)
+
+<a id="ref-11"></a>[11] M. Berkooz, O. Mamroud, *A cordial introduction to double scaled SYK* (2024). [arXiv:2407.09396](https://arxiv.org/abs/2407.09396)
+
+<a id="ref-12"></a>[12] H. W. Lin, *The bulk Hilbert space of double scaled SYK*, JHEP 11 (2022) 060. [arXiv:2208.07032](https://arxiv.org/abs/2208.07032)
+
+### 7.3 Free probability and classical simulation of random Hamiltonians
+
+<a id="ref-13"></a>[13] M. Ding, R. King, T. Schuster, *Classical algorithms for sparse random Hamiltonians via free probability* (2026). [arXiv:2611.33128](https://arxiv.org/abs/2611.33128)
+
+<a id="ref-14"></a>[14] C.-F. Chen, A. M. Dalzell, M. Berta, F. G. S. L. Brandão, J. A. Tropp, *Sparse random Hamiltonians are quantumly easy*, Phys. Rev. X 14, 011014 (2024). [arXiv:2302.03394](https://arxiv.org/abs/2302.03394)
+
+<a id="ref-15"></a>[15] G. H. Low, I. L. Chuang, *Hamiltonian simulation by qubitization*, Quantum 3, 163 (2019). [arXiv:1610.06546](https://arxiv.org/abs/1610.06546)
+
+<a id="ref-16"></a>[16] L. G. Gunderman, A. J. Jena, L. Dellantonio, *Minimal qubit representations of Hamiltonians via conserved charges* (2023). [arXiv:2308.01986](https://arxiv.org/abs/2308.01986)
+
+<a id="ref-17"></a>[17] B. Swingle, *Single-instance observables in the Sachdev-Ye-Kitaev model* (2026). [arXiv:2609.16130](https://arxiv.org/abs/2609.16130)
+
+<a id="ref-18"></a>[18] A. Schmidhuber, A. Zlokapa, *Polynomial-time classical algorithms for mean-field models up to the glass transition* (2026). [arXiv:2610.06807](https://arxiv.org/abs/2610.06807)
+
+### 7.4 OTOCs: classical algorithms and experiment
+
+<a id="ref-19"></a>[19] Y. Liu, Y. Quek, S. Vardhan, T. Zhou, *An efficient classical algorithm for OTOCs in chaotic quantum dynamics* (2026). [arXiv:2611.12773](https://arxiv.org/abs/2611.12773)
+
+<a id="ref-20"></a>[20] L. Lewis, A. A. Mele, R. de Wolf, J. R. McClean, A. Abbas, *A provably efficient classical algorithm for simulating OTOC(1) in 1D* (2026). [arXiv:2611.24640](https://arxiv.org/abs/2611.24640)
+
+<a id="ref-21"></a>[21] T. Schuster, A. Elben, *Probing the classical complexity of quantum dynamics experiments* (2026). [arXiv:2609.31830](https://arxiv.org/abs/2609.31830)
+
+<a id="ref-22"></a>[22] D. A. Abanin, R. Acharya, L. Aghababaie-Beni et al. (Google Quantum AI), *Constructive interference at the edge of quantum ergodic dynamics* (2025). [arXiv:2506.10191](https://arxiv.org/abs/2506.10191)
