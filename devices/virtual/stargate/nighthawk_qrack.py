@@ -26,7 +26,7 @@ gate-for-gate with the paper and the BlueQubitDev/rcs-nighthawk release:
   combine    inverse-variance mean over instances; unweighted log10 exponential fit
              of the mirror points (analysis/fidelity_vs_depth.py).
 
-Consolidated tool. This one file holds every Nighthawk simulation of thereminq-examples/devices/released/nighthawk; it
+Consolidated tool. This one file holds every Nighthawk simulation of thereminq-examples/devices/nighthawk; it
 is the only entry point (the per-folder scripts and their forwarding wrappers are gone):
   rcs-, vqe-, shrs-nighthawk   the commands below (run, hwxeb, layoutsearch, shor9, ...)
   ghz-, dual-nighthawk         the `ghz` command (its own parser: ghz -h)
@@ -94,7 +94,8 @@ Subcommands
             r3x2 picks a Nighthawk device (r3x2: two 520-qubit chips, ten l-couplers), r3x2s and clover6 a model:
             field -h.
   erepr     ER=EPR on the cloverleaf and the cloverfield : derive, plan, run,
-            ds, pairs, table, aceprobe, selftest: erepr -h.
+            ds, pairs, table, aceprobe, selftest: erepr -h. erepr stargate: the virtual ER-GATE
+            device (Tier 1 of the ER=EPR Stargate spec) on PyQrack: erepr stargate -h.
 
 Backends
   exact   QrackSimulator. Patched circuits factorise, and QUnit keeps the patches
@@ -386,7 +387,7 @@ def _is_repo(p):
 
 def find_repo(repo=None):
     """--repo if given; else $NIGHTHAWK_REPO; else a folder holding data/layout.json, or an
-    rcs-nighthawk clone, in the working dir, next to this script, or up to 5 parents up."""
+    rcs-nighthawk clone, in the working dir, next to this script, or up to 3 parents up."""
     if repo:
         if _is_repo(repo):
             return Path(repo)
@@ -394,7 +395,7 @@ def find_repo(repo=None):
     here, script = Path.cwd(), Path(__file__).resolve().parent
     cands = [os.environ.get("NIGHTHAWK_REPO")]
     for base in (here, script):
-        for p in [base, *list(base.parents)[:5]]:
+        for p in [base, *list(base.parents)[:3]]:
             cands += [p, p / REPO_NAME]
     for c in cands:
         if _is_repo(c):
@@ -1030,21 +1031,6 @@ def amp_bytes():
     """Bytes per complex amplitude of this Qrack build (fp16 4, fp32 8, fp64 16)."""
     from pyqrack.qrack_system import Qrack
     return 2 ** (Qrack.fppow - 2)
-
-
-def plan_amp_bytes():
-    """amp_bytes() for memory plans; fp32 (8) where PyQrack does not load."""
-    try:
-        return amp_bytes()
-    except Exception:
-        return 8
-
-
-def ace_ancillae(opts_or_args):
-    """Qubits QrackAceBackend adds to every patch: 1 with error detection (the default), 0 with
-    --no-ace-error-detection. Plans count them so that a planned width is the simulator's own."""
-    get = opts_or_args.get if isinstance(opts_or_args, dict) else (lambda k, d=None: getattr(opts_or_args, k, d))
-    return 1 if get("ace_error_detection", True) else 0
 
 
 # ================================================================== VRAM + GTT
@@ -14408,7 +14394,7 @@ Field
                 ghost room is then judged by the VRAM / GTT split instead of the register's
                 width caps, so wider patches and more ghost links fit on 8 GB dies
 
-Devices (--device NAME sets --chips, --arrangement, --links and --pair-links; giving any of them overrides it)
+Devices (--device NAME sets --chips, --arrangement and --links; giving any of the three overrides it)
   r2      one Nighthawk chip: nighthawk120, the whole 12 x 10 square lattice, 120 qubits
   r1x2    IBM's two-module Nighthawk r1 demonstration: nighthawk120*2, 1 x 2, four l-couplers
           (arXiv:2610.29986: state transfer 99.0 % mean, distant CZ 94.75 % mean; LCOUPLER in this file)
@@ -14417,9 +14403,7 @@ Devices (--device NAME sets --chips, --arrangement, --links and --pair-links; gi
           the 520 qubits and all 994 couplers of the 20 x 26 lattice, 46 of them carried by the loom. The way
           to run r3 on QrackAceBackend: a ring of patches does not hold a 20 x 26 lattice
   r3x2    the system IBM plans for 2027: nighthawk520*2, 1 x 2, ten l-couplers, 1,040 qubits
-  r3x2t   r3x2 as eight tiles (r3t twice, 2 x 4, --pair-links 1-2:0,2,4,6,8;5-6:1,3,5,7,9): every coupler and
-          the ten l-couplers of r3x2 on the same sites, 102 loom links; the way to run r3x2 on QrackAceBackend
-  r3x2s  r3x2 scaled to what runs here: nighthawk120*2, 1 x 2, ten l-couplers
+  r3x2s   r3x2 scaled to what runs here: nighthawk120*2, 1 x 2, ten l-couplers
   clover6   hypothetical, not an IBM device: nighthawk120*6, 2 x 3, ten l-couplers per pair (720 qubits; this
             tool's r3 model before the announcement); one chip worker per chiplet, so --gpus 0-5 puts one
             chiplet on each of six dies. The topology, port and Quantum NUMA studies were done on it
@@ -14639,9 +14623,6 @@ class GhostRoom:
         else:
             W, N = None, None
         self.W, self.N = W, N
-        # the patch's ancilla only where QrackAceBackend has one: with --no-ace-error-detection every
-        # simulator is one qubit narrower, half the memory, and the caps hold the simulator's own width
-        self.ancillae = ace_ancillae(opts)
 
     def widths(self, extra=()):
         from collections import Counter
@@ -14649,7 +14630,7 @@ class GhostRoom:
         for x in extra:
             for s_ in self.sids[x]:
                 w[s_] += 1
-        return [w[p_] + self.ancillae for p_ in self.patches]
+        return [w[p_] + 1 for p_ in self.patches]
 
     def take(self, anchor):
         if self.exact:
@@ -14677,7 +14658,7 @@ class GhostRoom:
     def gib(self):
         if self.exact:
             return None
-        g = [2 ** w * plan_amp_bytes() / 2 ** 30 for w in self.widths()]
+        g = [2 ** w * 8 / 2 ** 30 for w in self.widths()]
         return sum(g) + max(g)
 
     def split(self, vram_gb=8.0, gtt_gb=0.0):
@@ -14691,10 +14672,7 @@ class Field:
 
     def __init__(self, repo, chip_specs, arrangement=None, links="all", link_rows=None, link_cols=None,
                  ghost=None, cut_links=False, topology="grid", hub=None, pairs=None, long_links=None, port=None,
-                 port_site="inner", stack=False, pair_links=None):
-        # per chip pair (lower, higher index): its own --links value (K or all) or the lattice rows / columns
-        # that get a link, in place of links / link_rows / link_cols for that pair
-        self.pair_links = {tuple(sorted(k)): v for k, v in (pair_links or {}).items()}
+                 port_site="inner", stack=False):
         self.stack = bool(stack)              # chips stacked face to face: links join the same site on both chips
         self.cut = bool(cut_links)            # links placed (same anchors, same tag base) but not in the circuit
         self.repo = find_repo(repo)
@@ -14748,10 +14726,10 @@ class Field:
                 self._link_stack(min(c, d), max(c, d), links, used, k_)
             elif ci == di and abs(cj - dj) == 1:
                 lt, rt = (c, d) if cj < dj else (d, c)
-                self._link_pair(lt, rt, True, *self._pair_spec(c, d, links, link_rows), used)
+                self._link_pair(lt, rt, True, links, link_rows, used)
             elif cj == dj and abs(ci - di) == 1:
                 tp, bt = (c, d) if ci < di else (d, c)
-                self._link_pair(tp, bt, False, *self._pair_spec(c, d, links, link_cols), used)
+                self._link_pair(tp, bt, False, links, link_cols, used)
             else:
                 far.append((c, d))
         for c, d in far:
@@ -14788,14 +14766,6 @@ class Field:
                 self.pos.append((ci * (self.R_dev + 1) + r, cj * (self.C_dev + 1) + cc))
         self.grid = (gr * (self.R_dev + 1), gc * (self.C_dev + 1))
         self.name = "cloverfield"
-
-    def _pair_spec(self, c, d, links, chosen):
-        """(links, chosen lines) for chip pair c-d: its pair_links entry if it has one (a list: the lines that
-        get a link; otherwise a --links value), else the field's own."""
-        v = self.pair_links.get((min(c, d), max(c, d)))
-        if v is None:
-            return links, chosen
-        return (links, list(v)) if isinstance(v, (list, tuple)) else (str(v), None)
 
     def _chip_pairs(self, topology, hub, extra):
         """The chip pairs that get l-couplers, in placement order. grid: every pair of grid neighbours (row-major,
@@ -15125,9 +15095,6 @@ class Field:
             long_links=[[u, v] for u, v in sorted(self.long)])
         if self.stack:
             topo["stack"] = True
-        if self.pair_links:
-            topo["pair_links"] = [[c, d, list(v) if isinstance(v, (list, tuple)) else str(v)]
-                                  for (c, d), v in sorted(self.pair_links.items())]
         if self.port:
             topo.update(topology=self.topology, chip_pairs=[list(p) for p in self.chip_pairs], hub=self.hub,
                         long_links=[[u, v] for u, v in sorted(self.long)],
@@ -15698,24 +15665,7 @@ def build_field(a):
     return Field(a.repo, specs, arr, a.links, rows, cols, ghost=ghost, cut_links=getattr(a, "cut_links", False),
                  topology=getattr(a, "topology", "grid"), hub=getattr(a, "hub", None), pairs=pairs,
                  long_links=getattr(a, "long_links", None), port=getattr(a, "link_port", None),
-                 port_site=getattr(a, "port_site", "inner") or "inner", stack=getattr(a, "stack", False),
-                 pair_links=parse_pair_links(getattr(a, "pair_links", None)))
-
-
-def parse_pair_links(text):
-    """--pair-links "1-2:0,2,4,6,8;5-6:1,3,5,7,9;0-4:all": per chip pair, the lattice lines that get a link (rows
-    between horizontal neighbours, columns between vertical ones) or a --links value (K or all)."""
-    if not text:
-        return None
-    out = {}
-    for part in (t.strip() for t in text.split(";")):
-        if not part:
-            continue
-        pr, val = part.split(":", 1)
-        c, d = (int(x) for x in pr.split("-"))
-        # several numbers: the lines; one number or all: a --links value for the pair
-        out[(min(c, d), max(c, d))] = [int(x) for x in val.split(",")] if "," in val else val.strip()
-    return out
+                 port_site=getattr(a, "port_site", "inner") or "inner", stack=getattr(a, "stack", False))
 
 
 def engine_opts(a):
@@ -16190,86 +16140,9 @@ def chip_memory(spec, opts):
     site = transpile_layout(lay, lay.n, a, row, int(a.ace_width))
     sids = [frozenset(s for s, _ in u) for u in row["unpack"]]
     patches = sorted({next(iter(s)) for s in sids if len(s) == 1})
-    widths = [sum(1 for x in site if p in sids[x]) + ace_ancillae(opts) for p in patches]
-    gib = [2 ** w * plan_amp_bytes() / 2 ** 30 for w in widths]
+    widths = [sum(1 for x in site if p in sids[x]) + 1 for p in patches]
+    gib = [2 ** w * 8 / 2 ** 30 for w in widths]
     return widths, sum(gib) + max(gib)
-
-
-# ebits a two-qubit gate can add across a cut (log2 of its operator Schmidt rank): controlled gates 1,
-# the swap family 2 (a swap carries a qubit's whole state, entanglement included, to the other side)
-# Empirical fit of measured Hamming signals to the cut load x (seam + loom ebits per qubit, forward half):
-# ln F = -CUT_FIT_K x^2, from 15 points (r3t, 2 tiles, r3x2s, 1 tile on an L4; clover6 on an A100 80GB;
-# d4 to d16; nnqab, no error detection, ghost loom), rms 0.14 in ln F. A guide for comparing layouts and
-# fields under those settings, not a law: other gate sets, backends or looms need their own fit.
-CUT_FIT_K = 0.108
-G2_CUT_EBITS = dict(cz=1, acz=1, cx=1, cy=1, acx=1, acy=1, swap=2, pswap=2, mswap=2, nswap=2, iswap=2, iiswap=2)
-
-
-def field_cut_report(field, opts, depths, protocol="nnqab", instances=(0, 1, 2)):
-    """Two-qubit gates of the forward half U of the field's Hamming circuits (fxeb_cycles, field_gates), by
-    where they act: inside one ACE patch (bulk, applied exactly), across an ACE seam inside a chip (seam), or
-    between chips (loom). Each gate counts the ebits it can add across a cut (G2_CUT_EBITS; CZ circuits 1),
-    averaged over the instances. Seam and loom ebits are the entanglement the simulation has to carry
-    across a cut it approximates: an upper bound per depth, by the rank argument (a tensor of rank r across
-    a split is a product of wires through one wire of dimension r).
-    Returns {d: dict(gates, bulk, seam, loom, seam_by_chip)} plus the coupler counts per class."""
-    seam_cp = []
-    for c, spec in enumerate(field.specs):
-        room = field.rooms[c] if field.rooms is not None else GhostRoom(spec, opts)
-        cut = set()
-        if not room.exact:
-            sid = [room.sids[room.site[q]] for q in range(field.chip_n[c])]
-            for col, es in field.lays[c].matchings.items():
-                for u, v in es:
-                    a_, b_ = sid[u], sid[v]
-                    if not (len(a_) == 1 and a_ == b_):
-                        cut.add((min(u, v), max(u, v)))
-        seam_cp.append(cut)
-    out = {}
-    for d in depths:
-        acc = dict(gates=0.0, bulk=0.0, seam=0.0, loom=0.0)
-        by_chip = [0.0] * len(field.specs)
-        for inst in instances:
-            cyc = fxeb_cycles(field, d, inst, field.n)
-            gates = field_gates(field, cyc, inst, protocol)
-            for ci, (_, es) in enumerate(cyc):
-                for j, (u, v) in enumerate(es):
-                    w = G2_CUT_EBITS.get(gates[ci][j], 1) if gates else 1
-                    acc["gates"] += 1
-                    cu, cv = field.chip_of[u], field.chip_of[v]
-                    if cu != cv:
-                        acc["loom"] += w
-                    else:
-                        lu, lv = field.local[u], field.local[v]
-                        if (min(lu, lv), max(lu, lv)) in seam_cp[cu]:
-                            acc["seam"] += w
-                            by_chip[cu] += w
-                        else:
-                            acc["bulk"] += w
-        k = len(instances)
-        out[d] = {key: v / k for key, v in acc.items()}
-        out[d]["seam_by_chip"] = [v / k for v in by_chip]
-    return out, [len(sc) for sc in seam_cp]
-
-
-def print_field_cut_report(field, opts, depths, protocol, loom):
-    rep_, seam_n = field_cut_report(field, opts, depths, protocol)
-    fit = opts["backend"] == "ace"        # CUT_FIT_K was measured on ACE chips
-    print(f"cut report: forward half U of the Hamming circuits ({protocol}, mean of 3 instances); ebits a gate "
-          f"can add across a cut: controlled gates 1, swap family 2")
-    print(f"  couplers: {sum(len(es) for es in field.matchings.values())} in the circuit, "
-          f"{sum(seam_n)} through an ACE seam (per chip {seam_n}), {len(field.links)} loom links ({loom})"
-          + (f"; {len(field.skipped)} facing pairs of the full device absent (skipped)" if field.skipped else ""))
-    print(f"  {'d':>3s} {'2q gates':>9s} {'bulk':>8s} {'seam':>8s} {'loom':>8s} {'cut/qubit':>9s} {'fit F':>7s}"
-          f"  seam per chip")
-    for d in depths:
-        r = rep_[d]
-        x = (r["seam"] + r["loom"]) / field.n
-        print(f"  {d:3d} {r['gates']:9.1f} {r['bulk']:8.1f} {r['seam']:8.1f} {r['loom']:8.1f} {x:9.3f} "
-              + (f"{math.exp(-CUT_FIT_K * x * x):7.4f}" if fit else f"{'-':>7s}") + "  "
-              + " ".join(f"{v:.0f}" for v in r["seam_by_chip"]))
-    print(f"  fit F = exp(-{CUT_FIT_K} x^2), x = cut/qubit: empirical, from measured nnqab Hamming runs on ACE chips "
-          f"(CUT_FIT_K)" + ("" if fit else "; not shown for exact chips"))
 
 
 def cmd_field_plan(a):
@@ -16330,8 +16203,7 @@ def cmd_field_plan(a):
             reg = f"; {seam} seam qubits, {anc} link anchors"
         print(f"chip {c}: {spec['name']}, {field.chip_n[c]} qubits"
               + (f" + {ng} ghosts" if ng else "")
-              + (f", patch widths {widths} ({'incl. ancilla' if ace_ancillae(opts) else 'no ancilla'}), peak about "
-                 f"{gb:.1f} GiB {'fp32' if plan_amp_bytes() == 8 else f'{plan_amp_bytes()} B/amp'}" if widths else "") + reg
+              + (f", patch widths {widths} (incl. ancilla), peak about {gb:.1f} GiB fp32" if widths else "") + reg
               + (f"\n        on one die: {describe_split(sp, a.vram_gb or 8.0, a.gtt or 0.0)}" if sp else ""))
     if on_cpu:
         print(f"one loom = {len(field.specs)} chip workers on the CPU: about {sum(total):.1f} GiB fp32 of host "
@@ -16370,157 +16242,32 @@ def cmd_field_plan(a):
               f"per {vram_gb if splits else a.die_gb:g} GB device: {'fits' if ok else 'DOES NOT FIT'}"
               + (f" (host memory mapped as GTT: {gtt_host:.1f} GiB per loom)" if gtt_host else "")
               + f"; devices per loom: {len(on_dev)}")
-    if getattr(a, "cut_report", None):
-        print_field_cut_report(field, opts, a.cut_report, a.cut_protocol, a.loom)
     if a.png:
-        draw_field(field, a.png, engine_opts(a) if hasattr(a, "backend") else None,
-                   f"device {a.device}" if getattr(a, "device", None) else None)
+        draw_field(field, a.png)
         print(f"drawn: {a.png}")
 
 
-FIELD_PATCH_COLOURS = ["#3b82c4", "#d98a1f", "#2a9d8f", "#c8557a", "#7b61c9", "#7f9a2e", "#2f9fc4", "#a8683c",
-                       "#5d6b7a", "#b0589f", "#4a9a5a", "#c46a4a"]
-
-
-def field_chip_patches(field, opts):
-    """Per chip: (patch of every local qubit, None on a seam qubit; the patch widths as the run allocates them;
-    their GiB fp32) on QrackAceBackend, else None. The ghost loom's own rooms (ghosts placed) where the field has
-    them, otherwise each chip's ACE placement alone."""
-    if not opts or opts.get("backend") != "ace":
-        return [None] * len(field.specs)
-    out, memo = [], {}
-    for c, spec in enumerate(field.specs):
-        room = field.rooms[c] if field.rooms else None
-        if room is None:
-            if spec["name"] not in memo:
-                try:
-                    memo[spec["name"]] = GhostRoom(spec, opts)
-                except (SystemExit, Exception) as err:
-                    print(f"# patches of chip {c} ({spec['name']}): {str(err).splitlines()[0] if str(err) else err}")
-                    memo[spec["name"]] = None
-            room = memo[spec["name"]]
-        if room is None or room.exact:
-            out.append(None)
-            continue
-        idx = {p_: i for i, p_ in enumerate(room.patches)}
-        patch = [idx[next(iter(room.sids[x]))] if len(room.sids[x]) == 1 else None for x in room.site]
-        out.append((patch, room.widths(), room.gib()))
-    return out
-
-
-def draw_field(field, path, opts=None, note=None):
-    """The field's lattice: per chip its ACE patches (tint and outline, patch numbers; untinted cells are seam
-    qubits, held in more than one patch), the qubit regions (bulk, seam, link anchor), the intra-chip couplers,
-    the placed l-couplers (black) and couplers between chips that got no link (dashed); above each chip its
-    register, patch widths (with the ghosts the loom placed) and peak GiB fp32."""
+def draw_field(field, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
-    from matplotlib.lines import Line2D
-    import matplotlib.patheffects as pe
-    surf, ink, ink2, muted = "#fcfcfa", "#0b0b0b", "#52514e", "#8a8984"
-    region_col = dict(bulk="#2a78d6", seam="#eb6834", anchor="#1baf7a", exact="#5d6b7a")
-    patches = field_chip_patches(field, opts)
-    # the field's chip grid, spread: room above every chip row for its labels, and a wider gap between columns
-    GR, GC = 2.4, 1.0
-    gc = field.arr[1]
-    pos = [(r + divmod(field.chip_of[q], gc)[0] * GR, x + divmod(field.chip_of[q], gc)[1] * GC)
-           for q, (r, x) in enumerate(field.pos)]
-    H = max(r for r, _ in pos) + 1
-    W = max(x for _, x in pos) + 1
-    below = field.arr[0] > 1               # the last chip row is labelled under its chips, clear of the links above
-    fig, ax = plt.subplots(figsize=(1.0 + 0.40 * W, 1.6 + 0.40 * (H + GR * (1 + below))), dpi=110, facecolor=surf)
-    ax.set_facecolor(surf)
+    cols = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#6250d6"]
+    H, W = field.grid
+    fig, ax = plt.subplots(figsize=(1.0 + 0.55 * W, 1.0 + 0.55 * H), dpi=110)
     ax.set_aspect("equal")
     ax.axis("off")
-    ax.set_xlim(-1.0, W)
-    ax.set_ylim(H + (GR - 0.6 if below else 0), -GR - 0.2)
-    anchors = field.anchor_set
-    at = {}                                       # (chip, (r, c)) -> patch, for the outlines
-    region = []
-    for q in range(field.n):
-        c = field.chip_of[q]
-        pp = patches[c]
-        p_ = pp[0][field.local[q]] if pp and field.local[q] < len(pp[0]) else None
-        at[(c, tuple(pos[q]))] = p_
-        region.append("anchor" if q in anchors else ("exact" if pp is None else "bulk" if p_ is not None else "seam"))
-    # patch tint and demarcation lines, patch numbers
-    cen = {}
-    for (c, (r, x)), p_ in at.items():
-        if p_ is None:
-            continue
-        col = FIELD_PATCH_COLOURS[p_ % len(FIELD_PATCH_COLOURS)]
-        ax.add_patch(Rectangle((x - 0.5, r - 0.5), 1, 1, fc=col, ec="none", alpha=0.20, zorder=0.4))
-        for (dr, dx), seg in (((-1, 0), ((x - 0.5, x + 0.5), (r - 0.5, r - 0.5))),
-                              ((1, 0), ((x - 0.5, x + 0.5), (r + 0.5, r + 0.5))),
-                              ((0, -1), ((x - 0.5, x - 0.5), (r - 0.5, r + 0.5))),
-                              ((0, 1), ((x + 0.5, x + 0.5), (r - 0.5, r + 0.5)))):
-            nb = (c, (r + dr, x + dx))
-            if nb in at and at[nb] != p_:
-                ax.plot(seg[0], seg[1], color=col, lw=1.8, zorder=1.6, solid_capstyle="projecting")
-        cen.setdefault((c, p_), []).append((r, x))
-    for (c, p_), pts in cen.items():
-        mr, mx = np.mean([a_ for a_, _ in pts]), np.mean([b_ for _, b_ in pts])
-        r, x = min(pts, key=lambda t: (t[0] - mr) ** 2 + (t[1] - mx) ** 2)
-        ax.text(x + 0.5, r + 0.5, f"p{p_}", fontsize=8, color=FIELD_PATCH_COLOURS[p_ % len(FIELD_PATCH_COLOURS)],
-                fontweight="bold", ha="center", va="center", zorder=6,
-                path_effects=[pe.withStroke(linewidth=2.4, foreground=surf)])
-    # couplers: intra-chip light, l-couplers black, couplers between chips with no link dashed
+    ax.set_xlim(-1, W)
+    ax.set_ylim(H, -1)
     for col, es in field.matchings.items():
         for u, v in es:
-            (r1, c1), (r2, c2) = pos[u], pos[v]
+            (r1, c1), (r2, c2) = field.pos[u], field.pos[v]
             lk = (min(u, v), max(u, v)) in field.link_set
-            ax.plot([c1, c2], [r1, r2], color=ink if lk else "#cfcfca", lw=2.6 if lk else 0.9, zorder=3 if lk else 1)
-    for (c, d, t, u, v) in field.skipped:
-        (r1, c1), (r2, c2) = pos[u], pos[v]
-        ax.plot([c1, c2], [r1, r2], color="#c8557a", lw=1.4, ls=(0, (2, 2)), zorder=2.5)
-    for reg, col in region_col.items():
-        qs = [q for q in range(field.n) if region[q] == reg]
-        if qs:
-            ax.scatter([pos[q][1] for q in qs], [pos[q][0] for q in qs], s=22 if reg != "anchor" else 34, color=col,
-                       zorder=4, edgecolors=surf, linewidths=0.6)
-    # chip labels
-    for c, spec in enumerate(field.specs):
-        qs = [q for q in range(field.n) if field.chip_of[q] == c]
-        top = min(pos[q][0] for q in qs)
-        bottom = max(pos[q][0] for q in qs)
-        left = min(pos[q][1] for q in qs)
-        last_row = below and c // gc == field.arr[0] - 1
-        pp = patches[c]
-        lab = f"chip {c}  {spec['name']}"
-        sub = ""
-        if pp:
-            ws, gb = pp[1], pp[2]
-            sub = f"{len(ws)} patches, widest {max(ws)}" + (f", {gb:.1f} GiB peak" if gb else "")
-        box = dict(fc=surf, ec="none", pad=1.2, alpha=0.92)       # readable over links crossing the gap
-        y_lab, y_sub = (bottom + 0.75, bottom + 1.5) if last_row else (top - 1.45, top - 0.7)
-        ax.text(left - 0.5, y_lab, lab, fontsize=9.5, color=ink, fontweight="bold", ha="left",
-                va="top" if last_row else "bottom", bbox=box, zorder=7)
-        if sub:
-            ax.text(left - 0.5, y_sub, sub, fontsize=8, color=ink2, ha="left", va="top" if last_row else "bottom",
-                    bbox=box, zorder=7)
-    loom = "" if not opts else (", ghost loom" if field.rooms else "")
-    n_ace = sum(1 for pp in patches if pp)
-    title = (f"cloverfield: {len(field.specs)} chips, {field.n} qubits, {len(field.links)} links placed"
-             + (f", {len(field.skipped)} couplers between chips without a link" if field.skipped else "") + loom)
-    sub = (f"ACE patches on {n_ace} of {len(field.specs)} chips (tint and outline; untinted cells are seam qubits)"
-           if n_ace else "exact chips: no ACE patches")
-    ax.set_title(title + "\n" + sub + (f"; {note}" if note else ""), loc="left", fontsize=11, color=ink, pad=6)
-    hands = [Line2D([], [], ls="", marker="o", color=region_col["bulk"], label="bulk (one patch)"),
-             Line2D([], [], ls="", marker="o", color=region_col["seam"], label="seam (patch boundary)"),
-             Line2D([], [], ls="", marker="o", color=region_col["anchor"], label="link anchor"),
-             Line2D([], [], color=ink, lw=2.6, label="l-coupler / loom link"),
-             Line2D([], [], color="#cfcfca", lw=1.2, label="intra-chip coupler")]
-    if not n_ace:
-        hands[0] = Line2D([], [], ls="", marker="o", color=region_col["exact"], label="qubit (exact chip)")
-        hands.pop(1)
-    if field.skipped:
-        hands.append(Line2D([], [], color="#c8557a", lw=1.4, ls=(0, (2, 2)), label="coupler between chips, no link"))
-    ax.legend(handles=hands, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=len(hands), frameon=False,
-              fontsize=9, handletextpad=0.4, columnspacing=1.4)
-    fig.savefig(path, bbox_inches="tight", facecolor=surf)
-    plt.close(fig)
+            ax.plot([c1, c2], [r1, r2], color="#0b0b0b" if lk else "#cfcfca", lw=3.2 if lk else 1.2, zorder=1 if not lk else 3)
+    for q, (r, c) in enumerate(field.pos):
+        ax.scatter([c], [r], s=60, color=cols[field.chip_of[q] % len(cols)], zorder=4, edgecolors="white", linewidths=1)
+    ax.set_title(f"cloverfield: {len(field.specs)} chips, {field.n} qubits, {len(field.links)} links (black)",
+                 fontsize=12, loc="left")
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
 
 
 # ================================================================== linksearch
@@ -17033,17 +16780,8 @@ def cmd_field_selftest(a):
     def dev(name, **kw):
         d = DEVICES[name]
         return build_field(argparse.Namespace(**dict(ta, chips=d["chips"], arrangement=d["arrangement"], links=d["links"],
-                                                     pair_links=d.get("pair_links"), **kw)))
+                                                     **kw)))
     d2, ds, d6, d1, dt = dev("r3x2"), dev("r3x2s"), dev("clover6"), dev("r1x2"), dev("r3t")
-    d8 = dev("r3x2t")
-    # r3x2t: site on the 20 x 52 lattice of the two r3 chips side by side (chip A columns 0-25, chip B 26-51)
-    at8 = lambda q: (10 * (d8.chip_of[q] // 4) + d8.cells[d8.chip_of[q]][d8.local[q]][0],
-                     [0, 12, 26, 38][d8.chip_of[q] % 4] + d8.cells[d8.chip_of[q]][d8.local[q]][1])
-    at2 = lambda q: (d2.cells[d2.chip_of[q]][d2.local[q]][0], 26 * d2.chip_of[q] + d2.cells[d2.chip_of[q]][d2.local[q]][1])
-    edges8 = {tuple(sorted((at8(u), at8(v)))) for es in d8.matchings.values() for u, v in es}
-    edges2 = {tuple(sorted((at2(u), at2(v)))) for es in d2.matchings.values() for u, v in es}
-    lc8 = {tuple(sorted((at8(u), at8(v)))) for u, v, _ in d8.links if (d8.chip_of[u] % 4 < 2) != (d8.chip_of[v] % 4 < 2)}
-    lc2 = {tuple(sorted((at2(u), at2(v)))) for u, v, _ in d2.links}
     at = lambda q: (10 * (dt.chip_of[q] // 2) + dt.cells[dt.chip_of[q]][dt.local[q]][0],
                     12 * (dt.chip_of[q] % 2) + dt.cells[dt.chip_of[q]][dt.local[q]][1])   # r3t: site on the 20 x 26 lattice
     rows3 = {r for r, _ in d2.cells[0]}
@@ -17057,16 +16795,12 @@ def cmd_field_selftest(a):
             and {tuple(sorted((at(u), at(v)))) for es in dt.matchings.values() for u, v in es}
             == {((r_, x_), (r_ + dr, x_ + dx)) for r_ in range(20) for x_ in range(26) for dr, dx in ((0, 1), (1, 0))
                 if r_ + dr < 20 and x_ + dx < 26}
-            and LCOUPLER["cz"] < LCOUPLER["transfer"] < LCOUPLER["transfer_target"]
-            and d8.n == 1040 and len(d8.links) == 102 and not d8.skipped and edges8 == edges2 and lc8 == lc2
-            and len(d8.describe().get("pair_links") or []) == 2)
+            and LCOUPLER["cz"] < LCOUPLER["transfer"] < LCOUPLER["transfer_target"])
     report("[14] devices: r3x2 is two 520-qubit chips (20 x 26) with ten l-couplers, 1,040 qubits; r3x2s the same "
            "shape on 120-qubit chips; r1x2 four l-couplers; clover6 the six-chiplet model; r3t four tiles with exactly "
-           "the couplers of the 20 x 26 lattice; r3x2t eight tiles with exactly the couplers and l-couplers of r3x2",
-           good,
+           "the couplers of the 20 x 26 lattice", good,
            f"r3x2 {d2.n} qubits, {len(d2.links)} links; r3x2s {ds.n}, {len(ds.links)}; clover6 {d6.n}, "
-           f"{len(d6.links)}; r3x2t {d8.n}, {len(d8.links)} ({len(lc8)} between the r3 chips, on r3x2's sites: "
-           f"{lc8 == lc2}); l-coupler CZ {LCOUPLER['cz']}")
+           f"{len(d6.links)}; l-coupler CZ {LCOUPLER['cz']}")
     print("ALL OK" if ok else "SOME CHECKS FAILED")
     raise SystemExit(0 if ok else 1)
 
@@ -17092,11 +16826,6 @@ DEVICES = {
                       "the two cuts linked, so the field has the 520 qubits and 994 couplers of the 20 x 26 chip"),
     "r3x2": dict(chips="nighthawk520*2", arrangement="1x2", links="10", gates=10000,
                  about="the system IBM plans for 2027: two Nighthawk r3 chips, 1,040 qubits, ten l-couplers"),
-    "r3x2t": dict(chips=",".join(["nighthawk120t", "nighthawk140"] * 4), arrangement="2x4", links="all",
-                  pair_links="1-2:0,2,4,6,8;5-6:1,3,5,7,9", gates=10000,
-                  about="r3x2 as eight tiles: each 520-qubit chip the four r3t tiles (all 46 couplers across its "
-                        "cuts linked), the ten l-couplers between the chips on the rows r3x2 puts them on, so it runs "
-                        "on QrackAceBackend with ACE patches"),
     "r3x2s": dict(chips="nighthawk120*2", arrangement="1x2", links="10", gates=10000,
                   about="r3x2 scaled to what runs here: the same two chips and ten l-couplers on 120-qubit chips"),
     "clover6": dict(chips="nighthawk120*6", arrangement="2x3", links="10", gates=10000,
@@ -17118,16 +16847,12 @@ def apply_device(a):
     if not hasattr(a, "chips"):
         return a
     preset = DEVICES[a.device] if getattr(a, "device", None) else {}
-    from_preset = a.chips is None
     if a.chips is None:
         a.chips = preset.get("chips", FIELD_DEFAULTS["chips"])
         if getattr(a, "arrangement", None) is None:
             a.arrangement = preset.get("arrangement")
     if a.links is None:
         a.links = preset.get("links", FIELD_DEFAULTS["links"])
-    # the preset's per-pair links belong to its own chips
-    if from_preset and getattr(a, "pair_links", None) is None and preset.get("pair_links"):
-        a.pair_links = preset["pair_links"]
     return a
 
 
@@ -17159,9 +16884,6 @@ def add_field_args(p):
     p.add_argument("--link-rows", dest="link_rows", default=None,
                    help="horizontal neighbours: lattice rows that get a link, e.g. 2,5,8 (overrides --links)")
     p.add_argument("--link-cols", dest="link_cols", default=None, help="vertical neighbours: lattice columns")
-    p.add_argument("--pair-links", dest="pair_links", default=None,
-                   help="per chip pair, its own links: I-J:ROWS (the rows, or columns for vertical neighbours, that "
-                        "get a link) or I-J:K or I-J:all, separated by ';', e.g. 1-2:0,2,4,6,8;5-6:1,3,5,7,9")
     p.add_argument("--topology", choices=["grid", "ring", "wheel", "hub", "none"], default="grid",
                    help="which chip pairs get l-couplers: grid (default): every pair of grid neighbours; ring: the "
                         "chips in a cycle around the grid centre; wheel: that ring as the rim plus every chord, so "
@@ -17278,11 +17000,6 @@ def field_main(argv=None):
     p = sub.add_parser("plan", help="the field: chips, couplers, links, memory, devices")
     add_field_args(p)
     p.add_argument("--die-gb", dest="die_gb", type=float, default=8.0)
-    p.add_argument("--cut-report", dest="cut_report", type=int, nargs="+", default=None, metavar="D",
-                   help="two-qubit gates of the Hamming circuits' forward half at these depths, by bulk / ACE "
-                        "seam / loom, weighted by the ebits each can add across a cut")
-    p.add_argument("--cut-protocol", dest="cut_protocol", choices=["nighthawk", "nnqab"], default="nnqab",
-                   help="the circuits of --cut-report: nnqab (the field benchmarks' gates) or nighthawk (CZ)")
     p.add_argument("--png", default=None, help="draw the field to this PNG")
     ls = sub.add_parser("linksearch", help="survival or Hamming signal against the number of links")
     add_field_args(ls)
@@ -17367,6 +17084,8 @@ Subcommands
   table     JSONL files side by side (mean +- sd over repetitions)
   aceprobe  Bell pairs across the two-patch register's site classes
   selftest  algebra, gates, routing, engines, ghost loom on the wide field, knit, pairs, against the reference
+  stargate  the virtual ER-GATE device (Tier 1 of the ER=EPR Stargate spec) on PyQrack: budget, run, otoc,
+            selftest; its own parser: erepr stargate -h
 
 Release data (layout.json, rcs/layout.py) as for nighthawk_qrack: --repo, $NIGHTHAWK_REPO, or an
 rcs-nighthawk clone next to this script.
@@ -17383,6 +17102,7 @@ Examples
   python3 nighthawk_qrack.py erepr run --backend ace --placement grid tiling lr seam-r --reps 8 --out erepr/ace.jsonl
   python3 nighthawk_qrack.py erepr run --backend loom --field narrow --loom ghost mean --out erepr/loom.jsonl
   python3 nighthawk_qrack.py erepr table erepr/*.jsonl
+  python3 nighthawk_qrack.py erepr stargate selftest
 """
 
 # ================================================================== inputs (as published)
@@ -19281,6 +19001,9 @@ def cmd_erepr_selftest(a):
 
 def erepr_main(argv=None):
     """`nighthawk_qrack.py erepr ...`: the ER=EPR commands."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "stargate":                              # the virtual ER-GATE device: its own parser
+        return sg_main(argv[1:])
     os.environ.setdefault("NIGHTHAWK_TILE_CACHE", str(HERE / "erepr" / "tiles.json"))
     ap = argparse.ArgumentParser(prog="nighthawk_qrack.py erepr", description=EREPR_DOC,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -19350,9 +19073,667 @@ def erepr_main(argv=None):
     q.add_argument("--reps", type=int, default=8)
     s = sub.add_parser("selftest")
     s.add_argument("--repo", default=None)
+    sub.add_parser("stargate", add_help=False, help="the virtual ER-GATE device: erepr stargate -h")
     a = ap.parse_args(argv)
     dict(derive=cmd_derive, plan=cmd_erepr_plan, run=cmd_erepr_run, ds=cmd_ds, pairs=cmd_pairs, table=cmd_table, aceprobe=cmd_aceprobe,
          selftest=cmd_erepr_selftest)[a.cmd](a)
+
+
+# ==================================================================================================
+# The virtual ER-GATE device (command `erepr stargate`)
+# ==================================================================================================
+SG_DOC = """
+nighthawk_qrack.py erepr stargate -- Tier 1 of the virtual ER=EPR holographic Stargate (ER-GATE) spec on PyQrack.
+
+The device does not exist; this group formalises what its Tier-1 requirements cost on the erepr encoding and
+tests the ones a simulator can test. Sparse q = 4 SYK (or erepr's learned Model 1) on N Majoranas per side, the
+split Jordan-Wigner encoding of `erepr` generalised to any even N: L on qubits 0 .. N/2 - 1, R on N/2 .. N - 1
+with the L parity in its strings, P = N, Q = N + 1.
+
+On QrackSimulator
+  |I>         measure_pauli on the N pairing strings 2 i psi_L^j psi_R^j, a Majorana correction where the outcome is +1
+  TFD(beta)   e^{-beta H_L / 2} |I>: the one non-unitary step (sparse expm on the L index), then in_ket and clone
+  protocol    e^{+i H_L t0}, swap(Q, L0), e^{-i H_L t0}, e^{i mu V}, e^{-i H_R t1}; second-order Trotter, every term a
+              native Pauli exponential (--gates exp) or a compiled CNOT ladder (--gates ladder)
+  readout     the 16 correlators <sigma_P tau> by pauli_expectation; I_PT and best F_avg as `erepr` (metrics)
+  OTOC        Re <P_i(t) P_j P_i(t) P_j>_beta by a Hadamard test on one ancilla (only the Paulis are controlled)
+  Simulators are built without PyQrack's QTensorNetwork layer (sg_sim): on this workload it loses accuracy with
+  depth (one e^{-iHt}, N = 8, 128 Trotter steps: 4e-2 from exact with it, 8e-6 without). --tensor-network keeps it.
+
+Subcommands
+  budget    resource counts per N, k against the spec's thresholds (no simulation): Pauli weights, CX per Trotter
+            step (line and all-to-all), V and TFD traffic across L|R, l-coupler fidelity, the Schmidt-load TFD cost
+            of erepr's TFDPrep, payload allowed by N >= 20 n, register size
+  run       ensemble I_PT(t) for both signs of mu, one Hamiltonian per seed; Trotter steps for eps_U per seed;
+            REQ-VER-02 (z >= 5 over >= 20 seeds), REQ-HAM-03 (logical CX <= 10,000), F_avg against 2/3.
+            --trotter-only stops after the step and gate counts
+  otoc      REQ-VER-01: OTOC decay and late revivals over random untrained Majorana pairs
+  selftest  algebra, |I>, H_L|I> = H_R|I>, Model 1 against erepr (I_PT 0.24107 / 0.10021, 3.21 bits), mu = 0,
+            Trotter convergence, a deep run against exact e^{-iHt}, OTOC at t = 0
+
+Spec thresholds (SG_SPEC): beta J >= 4, eps_U <= 1e-2 (eps / 3 per evolution), N >= 20 n Majoranas per n payload
+qubits, 10,000 two-qubit operations, 10 l-couplers at 99.3 % (r1) or 99.9 % (target), >= 20 disorder seeds, 5 sigma.
+
+Examples
+  python3 nighthawk_qrack.py erepr stargate selftest
+  python3 nighthawk_qrack.py erepr stargate budget --N 8 12 16 20 24 28 32 --k 2 4
+  python3 nighthawk_qrack.py erepr stargate run --N 12 --k 2 --seeds 20 --out erepr/stargate/n12k2.jsonl
+  python3 nighthawk_qrack.py erepr stargate run --N 16 --k 2 --seeds 20 --trotter-only
+  python3 nighthawk_qrack.py erepr stargate run --model model1
+  python3 nighthawk_qrack.py erepr stargate otoc --N 12 --k 2 --seeds 3 --pairs 6
+  add --gpu to any simulation for OpenCL
+
+Records (--out, JSONL, appended): test stargate_budget (one line per N, k), stargate_run (one line per seed, with its
+topology: hypergraph, roles, Pauli load, coupled qubit pairs with CX counts and class) and stargate_otoc (one line
+per pair). nighthawk_graph.py views 30-34 and --stargate-poster read them.
+"""
+
+SG_SPEC = dict(beta_min=4.0, eps_U=1e-2, payload_margin=20, ops_budget=10000, l_couplers=10,
+               seeds_min=20, z_min=5.0, F_classical=2 / 3, lc_fid=(0.993, 0.999))
+
+
+def sg_sim(n, gpu=False, tensor_network=False):
+    """QrackSimulator without the QTensorNetwork layer, otherwise the constructor's default stack (QUnit, paging,
+    CPU/GPU hybrid). The Python constructor always enables the layer; see SG_DOC for why it is left out here."""
+    from pyqrack import QrackSimulator
+    if tensor_network:
+        return QrackSimulator(n, is_gpu=gpu)
+    from pyqrack.qrack_system import Qrack
+    s = QrackSimulator.__new__(QrackSimulator)
+    s.is_pure_stabilizer = False
+    s.sid = Qrack.qrack_lib.init_count_type(n, False, False, True, False, False, True, False, True, bool(gpu), False, False)
+    s._throw_if_error()
+    return s
+
+
+def sg_qb(ps):
+    """(qubits, PyQrack Pauli bases) of a PS, qubits ascending"""
+    from pyqrack import Pauli
+    b = {"X": Pauli.PauliX, "Y": Pauli.PauliY, "Z": Pauli.PauliZ}
+    qs = sorted(ps.ops)
+    return qs, [b[ps.ops[q]] for q in qs]
+
+
+def sg_mask(ps):
+    """(x mask, z mask, number of Y) of a PS: P |i> = i^{#Y} (-1)^{popcount(i & z)} |i ^ x>"""
+    x = sum(1 << q for q, b in ps.ops.items() if b in "XY")
+    z = sum(1 << q for q, b in ps.ops.items() if b in "YZ")
+    return x, z, sum(1 for b in ps.ops.values() if b == "Y")
+
+
+def sg_parity(idx, z):
+    par = np.zeros(idx.size, dtype=np.int64)
+    b = idx & z
+    while z:
+        par ^= b & 1
+        b >>= 1
+        z >>= 1
+    return par
+
+
+class SgSplit:
+    """erepr's split encoding for any even N: N Majoranas per side on h = N / 2 qubits, P = N, Q = N + 1."""
+
+    def __init__(self, N):
+        if N % 2:
+            raise SystemExit("N must be even")
+        self.N, self.h = N, N // 2
+        self.P, self.Q, self.n = N, N + 1, N + 2
+        h = self.h
+        par = {q: "Z" for q in range(h)}
+        jw = lambda off, m, p, pre: PS(1 / SQ2, {**pre, **{off + q: "Z" for q in range(m)}, off + m: p})
+        self.L = [jw(0, j // 2, "XY"[j % 2], {}) for j in range(N)]
+        self.R = [jw(h, j // 2, "XY"[j % 2], par) for j in range(N)]
+        self.tau = [PS(1, {**par, h: "X"}), PS(1, {**par, h: "Y"}), PS(1, {h: "Z"})]
+
+    def quartic(self, side, idx):
+        p = PS()
+        for j in idx:
+            p = p * (self.L if side == "L" else self.R)[j]
+        if abs(p.c.imag) > 1e-12:
+            raise RuntimeError("a quartic Majorana product must be Hermitian")
+        return p
+
+    def H(self, side, terms):
+        """terms (coef, 0-based index tuple) -> real-coefficient Pauli strings"""
+        return [PS(c * p.c.real, p.ops) for c, idx in terms for p in [self.quartic(side, idx)]]
+
+    def pair(self, j):
+        """2 i psi_L^j psi_R^j: Hermitian, eigenvalues +-1"""
+        p = (self.L[j] * self.R[j]).scale(2j)
+        return PS(p.c.real, p.ops)
+
+    def V(self, used, qN):
+        """V = (i / qN) sum_{j < used} psi_L^j psi_R^j"""
+        return [self.pair(j).scale(1 / (2 * qN)) for j in range(used)]
+
+    def algebra(self):
+        ms = self.L + self.R
+        anti = max(abs((a_ * b).c + (b * a_).c) for a_, b in itertools.combinations(ms, 2))
+        sq = max(abs((m * m).c - 0.5) + len((m * m).ops) for m in ms)
+        return dict(majoranas=len(ms), max_anticommutator=float(anti), square_err=float(sq))
+
+
+def sg_edges(N, k, rng, tries=2000):
+    """k N hyperedges with every Majorana in 4 k of them (configuration model; greedy, distinct, for small N)"""
+    for _ in range(tries):
+        stubs = np.repeat(np.arange(N), 4 * k)
+        rng.shuffle(stubs)
+        edges = [tuple(sorted(int(x) for x in stubs[i:i + 4])) for i in range(0, len(stubs), 4)]
+        if all(len(set(e)) == 4 for e in edges) and len(set(edges)) == len(edges):
+            return edges
+    deg, edges = np.zeros(N, dtype=int), set()
+    while len(edges) < k * N:
+        order = np.lexsort((rng.random(N), deg))
+        for e in itertools.combinations(order[:8], 4):
+            e = tuple(sorted(int(x) for x in e))
+            if e not in edges:
+                edges.add(e)
+                deg[list(e)] += 1
+                break
+        else:
+            raise RuntimeError("no hypergraph found")
+    return sorted(edges)
+
+
+def sg_sparse_syk(N, k, seed, J=1.0):
+    """sparse SYK (Xu, Susskind, Su, Swingle): variance 3! J^2 / N^3 times C(N, 4) / (k N), so Tr H^2 is dense SYK's"""
+    rng = np.random.default_rng(seed)
+    edges = sg_edges(N, k, rng)
+    sd = math.sqrt(6.0 * J * J / N ** 3 * math.comb(N, 4) / (k * N))
+    return [(float(rng.normal(0, sd)), e) for e in edges]
+
+
+def sg_model(name, N, k, seed):
+    """(N, terms, Majoranas in V, qN): model1 is erepr's (7 of 8 in V, qN = 40); syk uses all N, qN = 4 N"""
+    if name == "model1":
+        return 8, [(c, tuple(j - 1 for j in idx)) for c, idx in MODEL1], 7, QN
+    return N, sg_sparse_syk(N, k, seed), N, Q_BODY * N
+
+
+class SgCount:
+    def __init__(self):
+        self.cx, self.cx_link, self.exp = 0, 0, 0
+
+
+def sg_ladder(sim, ps, theta, cnt, cut):
+    """exp(-i theta P): basis changes, an ascending CNOT ladder, one Z phase, back. The ladder crosses L|R once,
+    between the highest L and the lowest R qubit; every V term holds L qubit h - 1 and R qubit h."""
+    qs = sorted(ps.ops)
+    for q in qs:
+        if ps.ops[q] == "X":
+            sim.h(q)
+        elif ps.ops[q] == "Y":
+            sim.adjs(q)
+            sim.h(q)
+    pairs = list(zip(qs, qs[1:]))
+    for x, y in pairs:
+        sim.mcx([x], y)
+        cnt.cx += 1
+        cnt.cx_link += (x < cut) != (y < cut)
+    sim.mtrx([complex(np.exp(-1j * theta)), 0j, 0j, complex(np.exp(1j * theta))], qs[-1])
+    for x, y in reversed(pairs):
+        sim.mcx([x], y)
+        cnt.cx += 1
+        cnt.cx_link += (x < cut) != (y < cut)
+    for q in qs:
+        if ps.ops[q] == "X":
+            sim.h(q)
+        elif ps.ops[q] == "Y":
+            sim.h(q)
+            sim.s(q)
+
+
+def sg_pexp(sim, ps, theta, mode, cnt, cut):
+    """exp(-i theta c P) for a real-coefficient Pauli string c P; CX counted as the all-to-all ladder"""
+    th = theta * ps.c.real
+    if mode == "exp":
+        qs, bs = sg_qb(ps)
+        sim.exp(bs, -th, qs)                                       # exp(b, ph) = e^{i ph P}
+        cnt.exp += 1
+        cnt.cx += 2 * (len(qs) - 1)
+        cnt.cx_link += 2 * (any(q < cut for q in qs) and any(q >= cut for q in qs))
+    else:
+        sg_ladder(sim, PS(1, ps.ops), th, cnt, cut)
+
+
+def sg_evolve(sim, Hs, t, r, mode, cnt, cut):
+    """e^{-i H t}, second-order Trotter in r steps"""
+    if t == 0 or not Hs:
+        return
+    dt = t / r
+    for _ in range(r):
+        for p in Hs + Hs[::-1]:
+            sg_pexp(sim, p, dt / 2, mode, cnt, cut)
+
+
+def sg_prepare_I(sim, enc):
+    """every 2 i psi_L^j psi_R^j = -1 (the ground state of sum_j i psi_L^j psi_R^j): measure, and where the
+    outcome is +1 apply sqrt2 psi_L^j, which anticommutes with pair j and commutes with every other pair"""
+    from pyqrack import Pauli
+    for j in range(enc.N):
+        p = enc.pair(j)
+        qs, bs = sg_qb(p)
+        if (1 - 2 * int(sim.measure_pauli(bs, qs))) * p.c.real > 0:
+            fq, fb = sg_qb(enc.L[j])
+            for q, b in zip(fq, fb):
+                {Pauli.PauliX: sim.x, Pauli.PauliY: sim.y, Pauli.PauliZ: sim.z}[b](q)
+
+
+def sg_side_matrix(enc, Hs):
+    """H on the L qubits as a sparse 2^h x 2^h matrix"""
+    from scipy import sparse
+    d = 1 << enc.h
+    idx = np.arange(d, dtype=np.int64)
+    M = sparse.csr_matrix((d, d), dtype=complex)
+    for p in Hs:
+        x, z, ny = sg_mask(p)
+        ph = (1j ** ny) * (1 - 2 * sg_parity(idx, z))
+        M = M + sparse.csr_matrix((p.c.real * ph, (idx ^ x, idx)), shape=(d, d))
+    return M
+
+
+class SgDevice:
+    """one Hamiltonian instance: H_L, H_R, V, the TFD on a base simulator; each protocol run is a clone of it"""
+
+    def __init__(self, enc, terms, used, qN, beta, gpu=False, mode="exp", tn=False):
+        self.enc, self.used, self.qN, self.beta, self.gpu, self.mode, self.tn = enc, used, qN, beta, gpu, mode, tn
+        self.terms = [(float(c), tuple(int(j) for j in idx)) for c, idx in terms]
+        self.HL, self.HR, self.Vt = enc.H("L", terms), enc.H("R", terms), enc.V(used, qN)
+        sim = self.sim()
+        sg_prepare_I(sim, enc)
+        self.I_ket = np.array(sim.out_ket(), dtype=complex)
+        if beta == 0:
+            self.tfd, self.base = self.I_ket, sim
+        else:
+            self.tfd = self.thermal(self.I_ket, beta)
+            self.base = self.sim()
+            self.base.in_ket(self.tfd.astype(np.complex64))
+        s = np.linalg.svd(self.slab(self.tfd), compute_uv=False) ** 2
+        s = s[s > 1e-14]
+        self.S_TFD = float(-np.sum(s * np.log2(s)))
+
+    def sim(self, extra=0):
+        return sg_sim(self.enc.n + extra, self.gpu, self.tn)
+
+    def slab(self, ket):
+        h = self.enc.h
+        return ket.reshape(4, 1 << h, 1 << h)[0]                    # psi[r, l] with P = Q = 0
+
+    def thermal(self, ket, beta):
+        from scipy.sparse.linalg import expm_multiply
+        m = expm_multiply((-beta / 2) * sg_side_matrix(self.enc, self.HL), self.slab(ket).T).T
+        out = np.zeros_like(ket)
+        out[: m.size] = (m / np.linalg.norm(m)).ravel()
+        return out
+
+    def hlhr(self):
+        """|(H_L - H_R) |I>|: the constraint every TFD here meets"""
+        v, out = self.I_ket, np.zeros_like(self.I_ket)
+        idx = np.arange(v.size, dtype=np.int64)
+        for sign, Hs in ((1, self.HL), (-1, self.HR)):
+            for p in Hs:
+                x, z, ny = sg_mask(p)
+                out[idx ^ x] += sign * p.c.real * (1j ** ny) * (1 - 2 * sg_parity(idx, z)) * v
+        return float(np.linalg.norm(out))
+
+    def protocol(self, mu, t0, t1, r, cnt=None, keep_sim=False):
+        enc, cnt, cut = self.enc, cnt or SgCount(), self.enc.h
+        sim = self.base.clone()
+        sim.h(enc.P)
+        sim.mcx([enc.P], enc.Q)
+        sg_evolve(sim, self.HL, -t0, r, self.mode, cnt, cut)
+        sim.swap(0, enc.Q)
+        cnt.cx += 3
+        sg_evolve(sim, self.HL, t0, r, self.mode, cnt, cut)
+        for p in self.Vt:                                          # e^{i mu V}; the terms commute
+            sg_pexp(sim, p, -mu, self.mode, cnt, cut)
+        sg_evolve(sim, self.HR, t1, r, self.mode, cnt, cut)
+        Tm = np.zeros((4, 4))
+        Tm[0, 0] = 1.0
+        sig = [PS(), PS(1, {enc.P: "X"}), PS(1, {enc.P: "Y"}), PS(1, {enc.P: "Z"})]
+        tau = [PS()] + enc.tau
+        for i, j in itertools.product(range(4), range(4)):
+            if i or j:
+                O = sig[i] * tau[j]
+                qs, bs = sg_qb(O)
+                Tm[i, j] = O.c.real * float(sim.pauli_expectation(qs, bs))
+        res = metrics(Tm)
+        res.update(cx=cnt.cx, cx_link=cnt.cx_link)
+        return (res, sim) if keep_sim else res
+
+
+def sg_roles(enc):
+    """qubit -> role: L0 .. L{h-1}, R0 .. R{h-1}, P, Q"""
+    return {**{q: f"L{q}" for q in range(enc.h)}, **{enc.h + q: f"R{q}" for q in range(enc.h)}, enc.P: "P", enc.Q: "Q"}
+
+
+def sg_coupler_kind(enc, u, v):
+    if enc.Q in (u, v) or enc.P in (u, v):
+        return "message"
+    if (u < enc.h) != (v < enc.h):
+        return "cross"
+    return "L" if u < enc.h else "R"
+
+
+def sg_topology(dev, r):
+    """What the protocol puts on which qubits, for nighthawk_graph.py: the interaction hypergraph on the Majoranas
+    (terms), the qubit roles, each qubit's Pauli load (H terms whose string touches it), and every qubit pair the
+    compiled circuit couples with its CX count per run (ascending ladders, as sg_ladder) and class: inside L,
+    inside R, cross (L|R: the l-coupler traffic) or message (P, Q)."""
+    enc = dev.enc
+    cx = collections.Counter()
+
+    def ladder(p, times_):
+        qs = sorted(p.ops)
+        for u, v in zip(qs, qs[1:]):
+            cx[(u, v)] += 2 * times_                                # down and back up
+    for p in dev.HL:
+        ladder(p, 2 * r * 2)                                        # S2: twice per step; two L evolutions
+    for p in dev.HR:
+        ladder(p, 2 * r)
+    for p in dev.Vt:
+        ladder(p, 1)
+    cx[(enc.P, enc.Q)] += 1
+    cx[(0, enc.Q)] += 3                                             # swap(L0, Q)
+    load = collections.Counter(q for Hs in (dev.HL, dev.HR) for p in Hs for q in p.ops)
+    deg = collections.Counter(j for _, idx in dev.terms for j in idx)
+    common = sorted(set.intersection(*[set(p.ops) for p in dev.Vt])) if dev.Vt else []
+    return dict(N=enc.N, h=enc.h, n=enc.n, roles={str(q): n_ for q, n_ in sg_roles(enc).items()},
+                terms=[[c, list(idx)] for c, idx in dev.terms], majorana_degree=[deg.get(j, 0) for j in range(enc.N)],
+                V_used=dev.used, V_common=common, load=[load.get(q, 0) for q in range(enc.n)],
+                couplers=[[u, v, int(c), sg_coupler_kind(enc, u, v)] for (u, v), c in sorted(cx.items())],
+                trotter_r=r)
+
+
+def sg_trotter_r(dev, mu, t, eps, rmax=48):
+    """smallest r with |psi_r - psi_exact| <= eps on the final protocol state; second order, so the distance to
+    the exact state is about (4 / 3) |psi_r - psi_2r| (phase-free: Qrack keeps no global phase across runs)"""
+    kets = {}
+
+    def ket(r):
+        if r not in kets:
+            kets[r] = np.array(dev.protocol(mu, t, t, r, keep_sim=True)[1].out_ket(), dtype=complex)
+        return kets[r]
+
+    def dist(x, y):
+        f = abs(np.vdot(x, y)) / (np.linalg.norm(x) * np.linalg.norm(y))
+        return math.sqrt(max(0.0, 2 * (1 - f)))
+    d = float("nan")
+    for r in range(1, rmax + 1):
+        d = 4 / 3 * dist(ket(r), ket(2 * r))
+        if d <= eps:
+            return r, d
+        kets.pop(r, None)
+    return None, d
+
+
+def sg_otoc(dev, i, j, t, r):
+    """Re <TFD| P_i(t) P_j P_i(t) P_j |TFD>, P = sqrt2 psi_L, P_i(t) = e^{iHt} P_i e^{-iHt}: a Hadamard test on one
+    ancilla; only the Paulis are controlled, the evolutions cancel on the ancilla's 0 branch"""
+    enc, anc = dev.enc, dev.enc.n
+    sim = dev.sim(extra=1)
+    ket = np.zeros(1 << (enc.n + 1), dtype=complex)
+    ket[: dev.tfd.size] = dev.tfd
+    sim.in_ket(ket.astype(np.complex64))
+    sim.h(anc)
+    Pi, Pj = enc.L[i].scale(SQ2), enc.L[j].scale(SQ2)
+    cnt = SgCount()
+    for P, tt in ((Pj, t), (Pi, -t), (Pj, t), (Pi, -t)):              # P_j, U, P_i, U^dag, P_j, U, P_i, U^dag
+        for q, b in P.ops.items():
+            {"X": sim.mcx, "Y": sim.mcy, "Z": sim.mcz}[b]([anc], q)
+        sg_evolve(sim, dev.HL, tt, r, dev.mode, cnt, enc.h)
+    sim.h(anc)
+    return 1 - 2 * float(sim.prob(anc))
+
+
+def sg_ladder_cost(qs, line):
+    """CX of one Pauli exponential: all-to-all 2 (w - 1); on a line, a gap of d sites bridged at 4 (d - 1)"""
+    if len(qs) < 2:
+        return 0
+    if not line:
+        return 2 * (len(qs) - 1)
+    return 2 * sum(1 if y - x == 1 else 4 * (y - x - 1) for x, y in zip(qs, qs[1:]))
+
+
+def sg_schmidt_tfd_cx(h):
+    """erepr's TFDPrep on h qubits per side: state preparation ~ 2^h, h copy CNOTs, two QSD unitaries (23/48) 4^h"""
+    return max(0, 2 ** h - h - 1) + h + 2 * int(math.ceil(23 / 48 * 4 ** h - 1.5 * 2 ** h + 4 / 3))
+
+
+def sg_budget_row(N, k, seed=0, r=None):
+    enc = SgSplit(N)
+    _, terms, used, qN = sg_model("syk", N, k, seed)
+    HL, V = enc.H("L", terms), enc.V(used, qN)
+    row = dict(N=N, k=k, qubits_per_side=enc.h, terms=len(terms), pauli_weight=float(np.mean([len(p.ops) for p in HL])),
+               step_cx_line=2 * sum(sg_ladder_cost(sorted(p.ops), True) for p in HL),
+               step_cx_a2a=2 * sum(sg_ladder_cost(sorted(p.ops), False) for p in HL),
+               V_local_cx=sum(sg_ladder_cost(sorted(q for q in p.ops if q < enc.h), False)
+                              + sg_ladder_cost(sorted(q for q in p.ops if q >= enc.h), False) for p in V),
+               V_link_cz=2 * len(V), V_common_qubits=sorted(set.intersection(*[set(p.ops) for p in V])),
+               tfd_copy_link=enc.h, tfd_schmidt_cx=sg_schmidt_tfd_cx(enc.h),
+               n_max_payload=N // SG_SPEC["payload_margin"], register_qubits=enc.n, register_bytes_fp32=8 * (1 << enc.n))
+    row["link_cz"] = row["V_link_cz"] + enc.h
+    row["link_fidelity"] = [float(f ** row["link_cz"]) for f in SG_SPEC["lc_fid"]]
+    if r:
+        evo = 3 * r * row["step_cx_line"]
+        rest = row["V_local_cx"] + row["V_link_cz"] + 3
+        row.update(r=r, ops_beta0=evo + rest + enc.h, ops_schmidt=evo + rest + row["tfd_schmidt_cx"])
+    return row
+
+
+def cmd_sg_budget(a):
+    rows, when = [], time.strftime("%Y-%m-%d %H:%M:%S")
+    print("N   k  q/side terms  w     S2 step CX line / a2a   V local / link  link CZ  F_link 99.3 / 99.9   "
+          "Schmidt TFD CX   n_max  register")
+    for N, k in itertools.product(a.N, a.k):
+        r = sg_budget_row(N, k, 0, a.r)
+        r.update(test="stargate_budget", when=when)
+        rows.append(r)
+        print(f"{N:3d} {k:2d} {r['qubits_per_side']:5d} {r['terms']:5d} {r['pauli_weight']:5.2f} {r['step_cx_line']:9d} / "
+              f"{r['step_cx_a2a']:6d}     {r['V_local_cx']:5d} / {r['V_link_cz']:4d}  {r['link_cz']:5d}    "
+              f"{r['link_fidelity'][0]:.3f} / {r['link_fidelity'][1]:.3f}     {r['tfd_schmidt_cx']:14d}   "
+              f"{r['n_max_payload']:3d}   {r['register_qubits']} q, {r['register_bytes_fp32'] / 2 ** 30:.3g} GiB"
+              + (f"; ops (r = {a.r}) beta0 {r['ops_beta0']}, Schmidt {r['ops_schmidt']}" if a.r else ""))
+    if a.out:                                                       # JSONL, one line per (N, k)
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        with open(a.out, "a") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+
+
+def cmd_sg_run(a):
+    out = []
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    fh = open(a.out, "a") if a.out else None
+    ts = times(a)
+    when = time.strftime("%Y-%m-%d %H:%M:%S")
+    for seed in ([0] if a.model == "model1" else range(a.seeds)):
+        N, terms, used, qN = sg_model(a.model, a.N, a.k, seed)
+        tic = time.time()
+        dev = SgDevice(SgSplit(N), terms, used, qN, a.beta, gpu=a.gpu, mode=a.gates, tn=a.tensor_network)
+        if a.model == "model1":
+            r, dist = 1, 0.0                                       # the five terms commute: one step is exact
+        else:
+            r, dist = sg_trotter_r(dev, -a.mu, a.t_check, a.eps / 3)
+            if r is None:
+                print(f"seed {seed}: Trotter did not converge (distance {dist:.2e})", flush=True)
+                continue
+        cnt = SgCount()
+        dev.protocol(-a.mu, a.t_check, a.t_check, r, cnt)
+        rec = dict(test="stargate_run", when=when, model=a.model, N=N, k=a.k if a.model == "syk" else None, seed=seed,
+                   beta=a.beta, mu=a.mu, r=r, trotter_err=dist, eps_U=a.eps, t_check=a.t_check, S_TFD=dev.S_TFD,
+                   cx_logical=cnt.cx, cx_link=cnt.cx_link, gates=a.gates, gpu=a.gpu, tensor_network=a.tensor_network,
+                   trotter_only=a.trotter_only, topology=sg_topology(dev, r))
+        if a.trotter_only:
+            print(json.dumps(rec), flush=True)
+        else:
+            rec.update(t=ts, I_neg=[], I_pos=[], F_neg=[], F_pos=[])
+            for t in ts:
+                m, p = dev.protocol(-a.mu, t, t, r), dev.protocol(a.mu, t, t, r)
+                rec["I_neg"].append(m["I"])
+                rec["I_pos"].append(p["I"])
+                rec["F_neg"].append(m["Favg"])
+                rec["F_pos"].append(p["Favg"])
+            kn, kp = int(np.argmax(rec["I_neg"])), int(np.argmax(rec["I_pos"]))
+            print(f"{a.model} N {N} k {a.k} seed {seed}: r {r} (err {dist:.1e}), S_TFD {dev.S_TFD:.2f} bits, {cnt.cx} CX "
+                  f"({cnt.cx_link} across L|R); peak I(-mu) {rec['I_neg'][kn]:.4f} at t {ts[kn]}, peak I(+mu) "
+                  f"{rec['I_pos'][kp]:.4f} at t {ts[kp]}; best F(-mu) {max(rec['F_neg']):.4f}", flush=True)
+        rec["seconds"] = round(time.time() - tic, 1)
+        out.append(rec)
+        if fh:
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+    if not out:
+        return
+    rs, cx = [x["r"] for x in out], [x["cx_logical"] for x in out]
+    print(f"Trotter ({len(out)} seeds): r median {np.median(rs):g} ({min(rs)} to {max(rs)}); logical CX median "
+          f"{np.median(cx):g} ({min(cx)} to {max(cx)}); REQ-HAM-03 ({SG_SPEC['ops_budget']}, before routing): "
+          f"{sum(c <= SG_SPEC['ops_budget'] for c in cx)} of {len(cx)} within")
+    if a.trotter_only or len(out) < 2:
+        return
+    In, Ip = np.array([x["I_neg"] for x in out]), np.array([x["I_pos"] for x in out])
+    k = int(np.argmax(In.mean(0)))
+    d = In[:, k] - Ip[:, k]
+    sd = d.std(ddof=1)
+    z = d.mean() / (sd / math.sqrt(len(d))) if sd > 0 else float("inf")
+    good = z >= SG_SPEC["z_min"] and len(out) >= SG_SPEC["seeds_min"]
+    Fn = np.array([max(x["F_neg"]) for x in out])
+    print(f"ensemble ({len(out)} seeds): peak of the mean I(-mu) {In.mean(0)[k]:.4f} at t {ts[k]}, I(+mu) there "
+          f"{Ip.mean(0)[k]:.4f}; dI {d.mean():.4f} +- {sd:.4f}, z {z:.1f}; REQ-VER-02 (z >= {SG_SPEC['z_min']:g}, "
+          f">= {SG_SPEC['seeds_min']} seeds): {'pass' if good else 'fail'}")
+    print(f"  best F(-mu) {Fn.mean():.4f} +- {Fn.std():.4f} against 2/3; REQ-ENT-02 payload at N = {out[0]['N']}: "
+          f"{out[0]['N'] // SG_SPEC['payload_margin']} qubits")
+
+
+def cmd_sg_otoc(a):
+    rows, ts = [], times(a)
+    when = time.strftime("%Y-%m-%d %H:%M:%S")
+    for seed in range(a.seeds):
+        N, terms, used, qN = sg_model(a.model, a.N, a.k, seed)
+        dev = SgDevice(SgSplit(N), terms, used, qN, a.beta, gpu=a.gpu, mode=a.gates, tn=a.tensor_network)
+        rng = np.random.default_rng(100 + seed)
+        live = sorted({j for _, idx in terms for j in idx})           # Model 1's pad psi^8 is conserved: left out
+        allp = [(i, j) for i in live for j in live if i != j]
+        for x in rng.choice(len(allp), size=min(a.pairs, len(allp)), replace=False):
+            i, j = allp[x]
+            rows.append(dict(test="stargate_otoc", when=when, model=a.model, N=N, k=a.k if a.model == "syk" else None,
+                             beta=a.beta, r=a.r, seed=seed, i=int(i), j=int(j), t=ts,
+                             F=[sg_otoc(dev, i, j, t, a.r) for t in ts]))
+    F = np.array([x["F"] for x in rows])
+    late = np.array(ts) >= a.late
+    print(f"{a.model} N {N} k {a.k} beta {a.beta}: {len(rows)} pairs over {a.seeds} seed(s)")
+    print("  t      mean F    min F    max F")
+    for t, c in zip(ts, F.T):
+        print(f"  {t:5.2f}  {c.mean():+.4f}  {c.min():+.4f}  {c.max():+.4f}")
+    if late.any():
+        A = np.abs(F[:, late])
+        print(f"  t >= {a.late}: mean |F| {A.mean():.4f}, largest {A.max():.4f}, pairs reaching {a.revival}: "
+              f"{100 * np.mean(A.max(axis=1) >= a.revival):.0f} %; REQ-VER-01: {'pass' if A.max() < a.revival else 'fail'}")
+    if a.out:                                                       # JSONL, one line per pair: nighthawk_graph.py views 30-34
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        with open(a.out, "a") as fh:
+            for x in rows:
+                fh.write(json.dumps(x) + "\n")
+
+
+def cmd_sg_selftest(a):
+    ok = True
+
+    def check(name, good, detail):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"  {name}: {detail}  {'ok' if good else 'FAIL'}")
+    print("== encoding ==")
+    for N in (8, 12):
+        al = SgSplit(N).algebra()
+        check(f"split encoding N = {N}", al["max_anticommutator"] < 1e-12 and al["square_err"] < 1e-12,
+              f"{al['majoranas']} Majoranas, max |{{a,b}}| {al['max_anticommutator']:.1e}")
+    print("== Model 1 against erepr ==")
+    N, terms, used, qN = sg_model("model1", 8, 0, 0)
+    dev = SgDevice(SgSplit(N), terms, used, qN, BETA, gpu=a.gpu)
+    check("|I> by measure_pauli and corrections", dev.hlhr() < 1e-5, f"|(H_L - H_R)|I>| {dev.hlhr():.1e}")
+    check("TFD entanglement", abs(dev.S_TFD - 3.21) < 0.01, f"{dev.S_TFD:.4f} bits (erepr 3.21)")
+    tw = TwoSided(Side(8, MODEL1))
+    for mu in (-MU, MU):
+        ref = tw.run(mu, T_WIND, T_WIND)["I"]
+        for mode in ("exp", "ladder"):
+            dev.mode = mode
+            r = dev.protocol(mu, T_WIND, T_WIND, 1)
+            check(f"I_PT, mu {mu:+g}, {mode}", abs(r["I"] - ref) < 2e-4, f"{r['I']:.5f} (erepr reference {ref:.5f})")
+    dev.mode = "exp"
+    check("no signalling at mu = 0", dev.protocol(0.0, T_WIND, T_WIND, 1)["I"] < 1e-4, "I_PT < 1e-4")
+    print("== sparse SYK ==")
+    N, terms, used, qN = sg_model("syk", 8, 2, 0)
+    d2 = SgDevice(SgSplit(N), terms, used, qN, BETA, gpu=a.gpu)
+    check("H_L|I> = H_R|I>", d2.hlhr() < 1e-5, f"{d2.hlhr():.1e}")
+    rr, dist = sg_trotter_r(d2, -MU, 2.0, SG_SPEC["eps_U"] / 3)
+    check("Trotter convergence (N = 8, t = 2)", rr is not None, f"r {rr}, error {dist:.1e}")
+    from scipy.sparse.linalg import expm_multiply
+    ex = expm_multiply(-1j * T_WIND * sg_side_matrix(d2.enc, d2.HL), d2.slab(d2.tfd).T).T.ravel()
+    for tn in (False, True):
+        d2.tn = tn
+        s_ = d2.sim()
+        s_.in_ket(d2.tfd.astype(np.complex64))
+        sg_evolve(s_, d2.HL, T_WIND, 128, "exp", SgCount(), d2.enc.h)
+        q = d2.slab(np.array(s_.out_ket(), dtype=complex)).ravel()
+        dd = math.sqrt(max(0.0, 2 * (1 - abs(np.vdot(q, ex)) / (np.linalg.norm(q) * np.linalg.norm(ex)))))
+        if tn:
+            print(f"  (reference) PyQrack's default stack with QTensorNetwork, the same 128 steps: {dd:.1e} from exact")
+        else:
+            check("deep run (128 steps, 8,192 exponentials) against exact e^(-iHt)", dd < 1e-4, f"{dd:.1e}")
+    d2.tn = False
+    f0 = sg_otoc(d2, 2, 5, 0.0, 1)
+    check("OTOC at t = 0 (distinct Majoranas anticommute)", abs(f0 + 1) < 1e-4, f"{f0:+.5f} (exact -1)")
+    print("selftest", "PASSED" if ok else "FAILED")
+    if not ok:
+        sys.exit(1)
+
+
+def sg_main(argv=None):
+    """`nighthawk_qrack.py erepr stargate ...`: the virtual ER-GATE device"""
+    ap = argparse.ArgumentParser(prog="nighthawk_qrack.py erepr stargate", description=SG_DOC,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def sim_args(p):
+        p.add_argument("--model", choices=["syk", "model1"], default="syk")
+        p.add_argument("--N", type=int, default=12, help="Majoranas per side (even)")
+        p.add_argument("--k", type=int, default=2, help="sparse SYK: k N hyperedges")
+        p.add_argument("--beta", type=float, default=BETA, help="TFD inverse temperature (spec: >= 4)")
+        p.add_argument("--gates", choices=["exp", "ladder"], default="exp",
+                       help="exp: native Pauli exponentials; ladder: compiled CNOT ladders")
+        p.add_argument("--gpu", action="store_true", help="OpenCL (QrackSimulator is_gpu)")
+        p.add_argument("--tensor-network", action="store_true", help="keep PyQrack's QTensorNetwork layer (see SG_DOC)")
+        p.add_argument("--tmin", type=float, default=0.0)
+        p.add_argument("--tmax", type=float, default=6.0)
+        p.add_argument("--dt", type=float, default=0.4)
+        p.add_argument("--out", default=None)
+    b = sub.add_parser("budget")
+    b.add_argument("--N", type=int, nargs="+", default=[8, 12, 16, 20, 24, 28, 32])
+    b.add_argument("--k", type=int, nargs="+", default=[2, 4])
+    b.add_argument("--r", type=int, default=None, help="Trotter steps for the op totals (from run)")
+    b.add_argument("--out", default=None)
+    r = sub.add_parser("run")
+    sim_args(r)
+    r.add_argument("--seeds", type=int, default=SG_SPEC["seeds_min"])
+    r.add_argument("--mu", type=float, default=MU)
+    r.add_argument("--eps", type=float, default=SG_SPEC["eps_U"], help="eps_U in total; eps / 3 per evolution")
+    r.add_argument("--t-check", type=float, default=T_WIND, help="time at which r is chosen")
+    r.add_argument("--trotter-only", action="store_true", help="only Trotter steps and gate counts per seed")
+    o = sub.add_parser("otoc")
+    sim_args(o)
+    o.set_defaults(tmax=8.0, dt=0.5)
+    o.add_argument("--seeds", type=int, default=4)
+    o.add_argument("--pairs", type=int, default=6)
+    o.add_argument("--r", type=int, default=6, help="Trotter steps per evolution")
+    o.add_argument("--late", type=float, default=4.0)
+    o.add_argument("--revival", type=float, default=0.5)
+    s = sub.add_parser("selftest")
+    s.add_argument("--gpu", action="store_true")
+    a = ap.parse_args(argv)
+    dict(budget=cmd_sg_budget, run=cmd_sg_run, otoc=cmd_sg_otoc, selftest=cmd_sg_selftest)[a.cmd](a)
 
 
 # ================================================================== configuration lab (the `lab` command)
