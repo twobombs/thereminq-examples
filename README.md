@@ -36,7 +36,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`positron`](./algorithms/positron/) | Qubit/antiqubit phase estimation via unitary inversion |
 | [`qaoa`](./algorithms/qaoa/) | ADAPT-QAOA for Max-Cut |
 | [`qec`](./algorithms/qec/) | Repetition-code QEC with Mitiq error mitigation (wrapper) |
-| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators and Loschmidt echoes via `pyqrackising` and PyQrack |
+| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators (TFIM & trapped-ion $U(1)$ charge-conserving `arXiv:2612.10163`) and Loschmidt echoes via `pyqrackising` and PyQrack |
 | [`qft`](./algorithms/qft/) | Semiclassical QFT: single-control-qubit Shor order finding and the QFT condensate |
 | [`qhrf`](./algorithms/qhrf/) | Exploratory reproductions of third-party QHRF coherence claims |
 | [`qllm-audit`](./algorithms/qllm-audit/) | Cryptographic backdoors in LLM weights: Shor-style RSA audit, statistical forensics, input firewall |

@@ -1,0 +1,2137 @@
+#!/usr/bin/env python3
+"""u1_otoc_qrack.py: Trapped-ion U(1) charge-conserving OTOC suite on PyQrack.
+
+Extends ``algorithms/qecho/`` with circuits, exact analytical bounds, diagonal vs.
+coherent off-diagonal echo diagnostics, causal light-cone pruning, error-mitigation
+calibrations, and multi-engine PyQrack feasibility benchmarks for random d-regular
+charge-conserving circuits studied in:
+
+    H. Gharibyan, S. Hariprakash, N. E. Sherman, C.-J. Lin, H. Karapetyan,
+    M. Z. Mullath, L. Broers, S. Yunoki, and H. Tepanyan,
+    "Heuristic Quantum Advantage from the Butterfly Effect:
+     OTOCs of Charge-Conserving Circuits on a Trapped-Ion Processor,"
+    arXiv:2612.10163v1 (2026); companion Zenodo dataset doi:10.5281/zenodo.24906483.
+
+Reuses the ancilla-free single-circuit nested echo readout ``1 - 2 * sim.prob(qm)``
+established in ``algorithms/qecho/Prototyping/quecho-pyqrack.py``, PyQrack OpenCL /
+no-tensor-network conventions from ``algorithms/qos/qos_qrack.py`` and
+``devices/virtual/timemachine/timemachine_qrack.py``, and compares expander (d = 5
+random regular) graphs against 1D nearest-neighbor chains across:
+
+  * ``qrack``  : Full-Hilbert-space PyQrack QrackSimulator (OpenCL GPU / CPU + QPager)
+  * ``qbdd``   : PyQrack Quantum Binary Decision Diagram (``is_binary_decision_tree``)
+  * ``sdrp``   : PyQrack Schmidt-Decomposition Rounding Parameter approximate engine
+  * ``bridge`` : PyQrack ``QrackBridge`` seam-truncated two-patch engine
+  * ``sector`` : Exact sparse U(1) charge-sector statevector solver (with QASM
+                 symmetry-gauge recovery for BlueQubit ``{u3, rzz}`` circuits)
+
+Subcommands
+-----------
+  theory       Print exact rational (Theorem A.2.1 / A.2.3 / Prop. B.2.1) curves
+  run          Run a trapped-ion U(1) OTOC charge sweep on a chosen engine
+  decomp       Measure diagonal (Z_4 phase-mask) vs. coherent off-diagonal OTOC
+  mitigate     Simulate trapped-ion pseudo-twirling, charge postselection & LOO shift
+  zenodo       Validate against BlueQubit's Zenodo N34 / N64 OpenQASM 2 dataset
+  feasibility  Run structured multi-engine PyQrack benchmark -> JSONL log
+  selftest     Deterministic self-test suite (~10 s on CPU)
+"""
+
+from __future__ import annotations
+
+import argparse
+import cmath
+import collections
+from fractions import Fraction
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+QRACK_LIB_PATH = os.environ.get("QRACK_LIB_PATH", "/usr/local/lib/qrack/libqrack_pinvoke.so")
+if os.path.exists(QRACK_LIB_PATH):
+    os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
+if "--gpu" in sys.argv:
+    os.environ.setdefault("QRACK_OCL_SYNC", "1")
+
+import numpy as np
+
+try:
+    from pyqrack import Pauli, QrackBridge, QrackSimulator
+    from pyqrack.qrack_system import Qrack
+
+    HAVE_QRACK = True
+    _QRACK_ERR: Optional[Exception] = None
+except Exception as exc:  # noqa: BLE001
+    HAVE_QRACK = False
+    _QRACK_ERR = exc
+
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_ZENODO_URL = "https://zenodo.org/records/24906483/files/bq_u1_otoc_circuits.zip?download=1"
+
+I2 = np.eye(2, dtype=np.complex128)
+PX = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+PY = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+PZ = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+ZZ = np.kron(PZ, PZ)
+ZTOT = np.diag([2.0, 0.0, 0.0, -2.0]).astype(np.complex128)
+
+
+# ==============================================================================
+# Exact Closed-Form U(1) Haar-Averaged OTOC Theory (Appendices A & B)
+# ==============================================================================
+
+def _bin(n: int, k: int) -> int:
+    if k < 0 or k > n:
+        return 0
+    return math.comb(n, k)
+
+
+def exact_u1_otoc_theory(n_qubits: int, q: int, z_psi: int = 1) -> Dict[str, Any]:
+    """Return exact rational late-time Haar averages for (N, q, z_psi).
+
+    Implements Theorem A.2.1 (C^(2)), Theorem A.2.3 (C^(4) = g + f * z_psi),
+    and Proposition B.2.1 (diagonal random walk C^(4)_diag vs. coherent
+    off-diagonal interference C^(4)_off) using ``fractions.Fraction`` to avoid
+    64-bit float cancellation at large N (e.g., N = 64 where D_32^2 ~ 3.4e36).
+    """
+    N = int(n_qubits)
+    if N < 2:
+        raise ValueError("n_qubits must be >= 2")
+    if q < 0 or q > N:
+        raise ValueError(f"charge q={q} out of bounds [0, {N}]")
+    if z_psi not in (-1, 1):
+        raise ValueError("z_psi must be +1 or -1")
+    if q == 0 and z_psi != 1:
+        raise ValueError("q = 0 only supports z_psi = +1")
+    if q == N and z_psi != -1:
+        raise ValueError("q = N only supports z_psi = -1")
+
+    def rho(s: int) -> Fraction:
+        return Fraction(s, N)
+
+    def mu(s: int) -> Fraction:
+        return 1 - 2 * rho(s)
+
+    D_q = _bin(N, q)
+    D_p1 = _bin(N, q + 1)
+    D_m1 = _bin(N, q - 1)
+    rho_q = rho(q)
+    mu_q = mu(q)
+
+    # Theorem A.2.1: E[C^(2)]
+    c2_inf = mu_q * (1 - Fraction(2, N))
+    e_c2 = z_psi * c2_inf
+
+    # Theorem A.2.3: E[pi_+], E[pi_-], weights w_{q+-2}, w_q
+    if q <= N - 2 and D_p1 >= 2:
+        rho_p1 = rho(q + 1)
+        mu_p1 = mu(q + 1)
+        e_pi_p = (D_p1 * D_p1 * (mu_p1 * mu_p1 * (1 - rho_p1) + rho_p1) - 1) / (D_p1 * D_p1 - 1)
+        w_p2 = (1 - rho_q) * (1 - e_pi_p)
+    else:
+        e_pi_p = Fraction(1)
+        w_p2 = Fraction(0)
+
+    if q >= 2 and D_m1 >= 2:
+        rho_m1 = rho(q - 1)
+        mu_m1 = mu(q - 1)
+        e_pi_m = (rho_m1 * D_m1 * D_m1 * (1 - mu_m1 * mu_m1)) / (D_m1 * D_m1 - 1)
+        w_m2 = rho_q * e_pi_m
+    else:
+        e_pi_m = Fraction(0)
+        w_m2 = Fraction(0)
+
+    w_q = (1 - rho_q) * e_pi_p + rho_q * (1 - e_pi_m)
+    assert w_p2 + w_q + w_m2 == 1
+
+    # Sector-resolved moments M_+-, S_+- and S
+    if q < N:
+        rho_p1 = rho(q + 1)
+        mu_p1 = mu(q + 1)
+        M_p = rho_p1 * mu_p1 * D_p1
+        if D_p1 >= 2:
+            S_p = (
+                rho_p1
+                * D_p1
+                * D_p1
+                * (rho_p1 * mu_p1 * mu_p1 * D_p1 * D_p1 + 1 - rho_p1 - mu_p1 * mu_p1)
+                / (D_p1 * D_p1 - 1)
+            )
+        else:
+            S_p = M_p * M_p
+    else:
+        M_p = Fraction(0)
+        S_p = Fraction(0)
+
+    if q > 0:
+        rho_m1 = rho(q - 1)
+        mu_m1 = mu(q - 1)
+        M_m = (1 - rho_m1) * mu_m1 * D_m1
+        if D_m1 >= 2:
+            S_m = (
+                (1 - rho_m1)
+                * D_m1
+                * D_m1
+                * ((1 - rho_m1) * mu_m1 * mu_m1 * D_m1 * D_m1 + rho_m1 - mu_m1 * mu_m1)
+                / (D_m1 * D_m1 - 1)
+            )
+        else:
+            S_m = M_m * M_m
+    else:
+        M_m = Fraction(0)
+        S_m = Fraction(0)
+
+    S_tot = S_p + S_m + 2 * M_p * M_m
+    term_p2 = w_p2 * mu(q + 2) if w_p2 != 0 else Fraction(0)
+    term_m2 = w_m2 * mu(q - 2) if w_m2 != 0 else Fraction(0)
+
+    if D_q > 1:
+        g = (S_tot - w_q) / (D_q * D_q - 1)
+        f = term_p2 + term_m2 + mu_q * (w_q * D_q * D_q - S_tot) / (D_q * D_q - 1)
+    else:
+        g = Fraction(0)
+        f = term_p2 + term_m2 + mu_q * w_q
+
+    e_c4 = g + f * z_psi
+
+    # Proposition B.2.1: Diagonal (incoherent walk) vs Off-diagonal (coherent)
+    zeta_q = (mu_q * D_q + z_psi) / (D_q + 1)
+    branch_p = Fraction(0)
+    if q < N:
+        kappa_p = (rho(q + 1) * D_p1 + 1) / (D_p1 + 1)
+        t_p2_diag = (1 - kappa_p) * mu(q + 2) if (1 - kappa_p) != 0 else Fraction(0)
+        branch_p = (1 - rho_q) * (t_p2_diag + kappa_p * zeta_q)
+
+    branch_m = Fraction(0)
+    if q > 0:
+        kappa_m = ((1 - rho(q - 1)) * D_m1 + 1) / (D_m1 + 1)
+        t_m2_diag = (1 - kappa_m) * mu(q - 2) if (1 - kappa_m) != 0 else Fraction(0)
+        branch_m = rho_q * (t_m2_diag + kappa_m * zeta_q)
+
+    e_c4_diag = z_psi * (branch_p + branch_m)
+    e_c4_off = e_c4 - e_c4_diag
+
+    return {
+        "N": N,
+        "q": q,
+        "z_psi": z_psi,
+        "nu": float(rho_q),
+        "D_q": D_q,
+        "c2": float(e_c2),
+        "c4": float(e_c4),
+        "c4_diag": float(e_c4_diag),
+        "c4_off": float(e_c4_off),
+        "g": float(g),
+        "f": float(f),
+        "w_pm": [float(w_m2), float(w_q), float(w_p2)],
+        "exact": {
+            "c2": e_c2,
+            "c4": e_c4,
+            "c4_diag": e_c4_diag,
+            "c4_off": e_c4_off,
+            "g": g,
+            "f": f,
+            "w_m2": w_m2,
+            "w_q": w_q,
+            "w_p2": w_p2,
+        },
+    }
+
+
+def thermo_u1_limits(nu: float, z_psi: int = 1) -> Dict[str, float]:
+    """Large-N thermodynamic limits (Eq. 168) at filling fraction nu = q/N."""
+    mu = 1.0 - 2.0 * float(nu)
+    c2 = z_psi * mu
+    c4 = mu * mu + z_psi * mu * (1.0 - mu * mu)
+    c4_diag = z_psi * mu
+    c4_off = mu * mu * (1.0 - z_psi * mu)
+    return {"nu": nu, "mu": mu, "c2": c2, "c4": c4, "c4_diag": c4_diag, "c4_off": c4_off}
+
+
+# ==============================================================================
+# Interaction Topologies & Native Trapped-Ion {U3, RZZ} Gate Synthesis
+# ==============================================================================
+
+def _bfs_distances(n_qubits: int, edges: Sequence[Tuple[int, int]], source: int) -> List[int]:
+    adj: List[List[int]] = [[] for _ in range(n_qubits)]
+    for u, v in edges:
+        adj[u].append(v)
+        adj[v].append(u)
+    dist = [-1] * n_qubits
+    dist[source] = 0
+    dq = collections.deque([source])
+    while dq:
+        cur = dq.popleft()
+        for nxt in adj[cur]:
+            if dist[nxt] < 0:
+                dist[nxt] = dist[cur] + 1
+                dq.append(nxt)
+    return dist
+
+
+def build_matching_graph(
+    n_qubits: int,
+    degree: int = 5,
+    topology: str = "rrg",
+    graph_seed: int = 265284248,
+) -> Dict[str, Any]:
+    """Construct edge-colored interaction matchings plus diameter sites (qm, qb).
+
+    Supports:
+      * ``rrg``: edge-colored random d-regular (d matchings for even N; maximally
+        packed disjoint matchings if N is odd or N <= degree) approximating Helios
+        all-to-all expander connectivity.
+      * ``ring1d``: 1D nearest-neighbor ring (2 brickwork matchings) for baseline
+        high-bulk-to-boundary vs. expander comparisons in PyQrack.
+    """
+    N = int(n_qubits)
+    if N < 4:
+        raise ValueError("n_qubits must be >= 4")
+
+    if topology == "ring1d":
+        even_m = [(2 * k, (2 * k + 1) % N) for k in range(N // 2)]
+        odd_m = [(2 * k + 1, (2 * k + 2) % N) for k in range(N // 2)]
+        if N % 2 == 1:
+            odd_m = [(2 * k + 1, (2 * k + 2) % N) for k in range((N - 1) // 2)]
+        matchings = [
+            [(min(u, v), max(u, v)) for u, v in even_m],
+            [(min(u, v), max(u, v)) for u, v in odd_m],
+        ]
+        all_edges = sorted({e for m in matchings for e in m})
+        qm = 0
+        qb = N // 2
+    elif topology == "rrg":
+        d_eff = min(degree, N - 1)
+        rng = np.random.default_rng(graph_seed)
+        matchings = []
+        used_edges = set()
+        for _color in range(d_eff):
+            best_m = None
+            for _attempt in range(500):
+                perm = rng.permutation(N).tolist()
+                cand = []
+                conflict = False
+                for k in range(0, N - 1, 2):
+                    u, v = perm[k], perm[k + 1]
+                    e = (u, v) if u < v else (v, u)
+                    if e in used_edges:
+                        conflict = True
+                        break
+                    cand.append(e)
+                if not conflict:
+                    best_m = cand
+                    break
+            if best_m is None:
+                # Fallback greedy matching respecting degree constraint if N is tiny
+                avail = set(range(N))
+                cand = []
+                verts = rng.permutation(N).tolist()
+                for u in verts:
+                    if u not in avail:
+                        continue
+                    for v in verts:
+                        if v in avail and v != u:
+                            e = (u, v) if u < v else (v, u)
+                            if e not in used_edges:
+                                cand.append(e)
+                                avail.remove(u)
+                                avail.remove(v)
+                                break
+                best_m = cand
+            for e in best_m:
+                used_edges.add(e)
+            matchings.append(best_m)
+        all_edges = sorted(used_edges)
+
+        # Find true graph diameter pair (qm, qb)
+        best_pair = (0, 1)
+        best_d = -1
+        for src in range(N):
+            dists = _bfs_distances(N, all_edges, src)
+            far = max(range(N), key=lambda v: dists[v])
+            if dists[far] > best_d:
+                best_d = dists[far]
+                best_pair = (src, far)
+        qm, qb = best_pair
+    else:
+        raise ValueError(f"Unsupported topology '{topology}' (use 'rrg' or 'ring1d')")
+
+    dists_from_m = _bfs_distances(N, all_edges, qm)
+    furthest_order = sorted(
+        [q for q in range(N) if q != qm],
+        key=lambda q: (-dists_from_m[q], q),
+    )
+    nearest_order = [qm] + list(reversed(furthest_order))
+    return {
+        "n_qubits": N,
+        "topology": topology,
+        "degree": len(matchings),
+        "matchings": matchings,
+        "edges": all_edges,
+        "qm": qm,
+        "qb": qb,
+        "diameter": dists_from_m[qb],
+        "furthest_order": furthest_order,
+        "nearest_order": nearest_order,
+    }
+
+
+def charge_qubits_for_q(graph: Dict[str, Any], q: int, z_psi: int = 1) -> List[int]:
+    """Return q excitation wires implementing z_psi = +1 (furthest) or -1 (nearest)."""
+    if q == 0:
+        return []
+    if z_psi == 1:
+        if q >= graph["n_qubits"]:
+            raise ValueError("z_psi=+1 is invalid when q == n_qubits")
+        return list(graph["furthest_order"][:q])
+    return list(graph["nearest_order"][:q])
+
+
+def su2_zyz(V: np.ndarray) -> Tuple[float, float, float]:
+    """Return (a, b, c) with Rz(a) Ry(b) Rz(c) == +-V/sqrt(det V)."""
+    det = np.linalg.det(V)
+    U = V / np.sqrt(det)
+    b = 2.0 * math.atan2(abs(U[1, 0]), abs(U[0, 0]))
+    if abs(U[0, 0]) > 1e-12 and abs(U[1, 0]) > 1e-12:
+        sum_ac = -2.0 * cmath.phase(U[0, 0])
+        diff_ac = 2.0 * cmath.phase(U[1, 0])
+    elif abs(U[0, 0]) <= 1e-12:
+        sum_ac = 0.0
+        diff_ac = 2.0 * cmath.phase(U[1, 0])
+    else:
+        sum_ac = -2.0 * cmath.phase(U[0, 0])
+        diff_ac = 0.0
+    return 0.5 * (sum_ac + diff_ac), b, 0.5 * (sum_ac - diff_ac)
+
+
+def rz_mat(th: float) -> np.ndarray:
+    return np.diag([cmath.exp(-0.5j * th), cmath.exp(0.5j * th)]).astype(np.complex128)
+
+
+def rx_mat(th: float) -> np.ndarray:
+    c, s = math.cos(th / 2.0), math.sin(th / 2.0)
+    return np.array([[c, -1.0j * s], [-1.0j * s, c]], dtype=np.complex128)
+
+
+def ry_mat(th: float) -> np.ndarray:
+    c, s = math.cos(th / 2.0), math.sin(th / 2.0)
+    return np.array([[c, -s], [s, c]], dtype=np.complex128)
+
+
+def u3_mat(theta: float, phi: float, lam: float) -> np.ndarray:
+    c, s = math.cos(theta / 2.0), math.sin(theta / 2.0)
+    return np.array(
+        [[c, -cmath.exp(1.0j * lam) * s], [cmath.exp(1.0j * phi) * s, cmath.exp(1.0j * (phi + lam)) * c]],
+        dtype=np.complex128,
+    )
+
+
+def rzz_mat(th: float) -> np.ndarray:
+    e0, e1 = cmath.exp(-0.5j * th), cmath.exp(0.5j * th)
+    return np.diag([e0, e1, e1, e0]).astype(np.complex128)
+
+
+def matrix_to_u3(U: np.ndarray) -> Tuple[float, float, float]:
+    """Decompose an arbitrary 2x2 unitary matrix into OpenQASM u3(theta, phi, lambda)."""
+    det = np.linalg.det(U)
+    V = U / np.sqrt(det)
+    a, b, c = su2_zyz(V)
+    # Check relative global sign between U/sqrt(det) and Rz(a) Ry(b) Rz(c)
+    check = rz_mat(a) @ ry_mat(b) @ rz_mat(c)
+    if np.vdot(check.ravel(), V.ravel()).real < 0:
+        a += 2.0 * math.pi
+    # u3(th, ph, la) = e^{i(ph+la)/2} Rz(ph) Ry(th) Rz(la)
+    return b, a, c
+
+
+def random_u1_gate(rng: np.random.Generator) -> Dict[str, Any]:
+    """Sample Haar-random U(1) 2-qubit unitary diag(e^{i alpha}, e^{i beta} V, e^{i gamma})."""
+    alpha, beta, gamma = rng.uniform(-math.pi, math.pi, 3).tolist()
+    Z_g = rng.normal(size=(2, 2)) + 1.0j * rng.normal(size=(2, 2))
+    Q, R = np.linalg.qr(Z_g)
+    d = np.diag(R)
+    Q = Q @ np.diag(np.where(np.abs(d) > 0, d / np.abs(d), 1.0))
+    V_su2 = Q / np.sqrt(np.linalg.det(Q))
+    G = np.zeros((4, 4), dtype=np.complex128)
+    G[0, 0] = cmath.exp(1.0j * alpha)
+    G[1:3, 1:3] = cmath.exp(1.0j * beta) * V_su2
+    G[3, 3] = cmath.exp(1.0j * gamma)
+    return {"alpha": alpha, "beta": beta, "gamma": gamma, "V": V_su2, "G": G}
+
+
+def u1_to_native_trapped_ion(
+    alpha: float,
+    beta: float,
+    gamma: float,
+    V_su2: np.ndarray,
+    wires: Tuple[int, int],
+) -> List[Tuple[str, Tuple[int, ...], Any]]:
+    """Synthesize a U(1) 2-qubit gate into native trapped-ion {u3, rzz} ops (3 RZZs)."""
+    i, j = wires
+    a, b, c = su2_zyz(V_su2)
+    dL, dR = a + math.pi / 2.0, c - math.pi / 2.0
+    sign_block = 1 if np.linalg.norm(rz_mat(dL) @ rx_mat(b) @ rz_mat(dR) - V_su2) < 1e-6 else -1
+    beta_eff = beta + (math.pi if sign_block < 0 else 0.0)
+    S = gamma - alpha
+    p0, p1 = 0.5 * (S / 2.0 + dL), 0.5 * (S / 2.0 - dL)
+    q0, q1 = 0.5 * (S / 2.0 + dR), 0.5 * (S / 2.0 - dR)
+    cxx = b / 4.0
+    czz = 0.5 * (beta_eff - 0.5 * (alpha + gamma))
+
+    # G = (Rz(p0)xRz(p1)) rzz(2 czz) (Hy^dag x Hy^dag) rzz(2 cxx) (Hy Hx^dag x ..) rzz(2 cxx) (Hx x Hx)(Rz(q0)xRz(q1))
+    Hx = rx_mat(math.pi / 2.0)
+    Hy = ry_mat(-math.pi / 2.0)
+    u_pre_i = matrix_to_u3(Hx @ rz_mat(q0))
+    u_pre_j = matrix_to_u3(Hx @ rz_mat(q1))
+    u_mid1 = matrix_to_u3(Hy @ Hx.conj().T)
+    u_post_i = matrix_to_u3(rz_mat(p0) @ Hy.conj().T)
+    u_post_j = matrix_to_u3(rz_mat(p1) @ Hy.conj().T)
+
+    return [
+        ("u3", (i,), u_pre_i),
+        ("u3", (j,), u_pre_j),
+        ("rzz", (i, j), 2.0 * cxx),
+        ("u3", (i,), u_mid1),
+        ("u3", (j,), u_mid1),
+        ("rzz", (i, j), 2.0 * cxx),
+        ("u3", (i,), u_post_i),
+        ("u3", (j,), u_post_j),
+        ("rzz", (i, j), 2.0 * czz),
+    ]
+
+
+# ==============================================================================
+# Circuit Builder & Causal Light-Cone Reduction (Appendix D.1)
+# ==============================================================================
+
+def sample_forward_cycle_ops(
+    n_qubits: int,
+    t_cycles: int,
+    graph: Dict[str, Any],
+    gate_seed: int = 11685,
+) -> List[Tuple[str, Tuple[int, ...], np.ndarray]]:
+    """Build forward U(t) as a chronological list of U(1) 1Q Rz and 2Q gates."""
+    rng = np.random.default_rng(gate_seed)
+    matchings = graph["matchings"]
+    d = len(matchings)
+    ops: List[Tuple[str, Tuple[int, ...], np.ndarray]] = []
+    for cyc in range(t_cycles):
+        phases = rng.uniform(-math.pi, math.pi, n_qubits)
+        for q in range(n_qubits):
+            ops.append(("rz", (q,), float(phases[q])))
+        for u, v in matchings[cyc % d]:
+            ginfo = random_u1_gate(rng)
+            ops.append(("u1", (u, v), ginfo["G"]))
+    return ops
+
+
+def _invert_forward_op(op: Tuple[str, Tuple[int, ...], Any]) -> Tuple[str, Tuple[int, ...], Any]:
+    kind, qs, payload = op
+    if kind == "rz":
+        return ("rz", qs, -float(payload))
+    if kind == "u1":
+        return ("u1", qs, payload.conj().T)
+    if kind == "rzz":
+        return ("rzz", qs, -float(payload))
+    if kind == "u3":
+        th, ph, la = payload
+        return ("u3", qs, (-th, -la, -ph))
+    if kind == "x":
+        return ("x", qs, None)
+    if kind == "z":
+        return ("z", qs, None)
+    raise ValueError(f"Cannot invert op kind={kind}")
+
+
+def build_echo_ops(
+    forward_ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    qb: int,
+    qm: int,
+    k_order: int = 2,
+    light_cone: bool = True,
+    phase_mask_s: Optional[Sequence[int]] = None,
+) -> List[Tuple[str, Tuple[int, ...], Any]]:
+    """Build U(1) folded echo circuit (k=1 -> C^(2), k=2 -> C^(4)) with light cone.
+
+    When ``phase_mask_s`` is given (length N array of integers mod 4), applies
+    Appendix B.4's diagonal S^{k_j} conjugation around the final W = U^dag X_B U
+    echo to suppress computational-basis coherences and isolate C^(4)_diag.
+    """
+    if k_order not in (1, 2):
+        raise ValueError("k_order must be 1 (C2) or 2 (C4)")
+
+    def _reduced_w(mid_ops: List[Tuple[str, Tuple[int, ...], Any]]) -> List[Tuple[str, Tuple[int, ...], Any]]:
+        if not light_cone:
+            kept = list(forward_ops)
+        else:
+            # Backward sweep from B along U^dag ... U: keep gates inside causal cone of B
+            cone = {qb}
+            kept_rev = []
+            for op in reversed(forward_ops):
+                if cone.intersection(op[1]):
+                    kept_rev.append(op)
+                    cone.update(op[1])
+            kept = list(reversed(kept_rev))
+        inv = [_invert_forward_op(op) for op in reversed(kept)]
+        return kept + mid_ops + inv
+
+    w_plain = _reduced_w([("x", (qb,), None)])
+    if k_order == 1:
+        seq = list(w_plain)
+    else:
+        if phase_mask_s is not None:
+            pre_phi = [("rz", (j,), 0.5 * math.pi * (int(s) % 4)) for j, s in enumerate(phase_mask_s) if int(s) % 4 != 0]
+            post_phi = [("rz", (j,), -0.5 * math.pi * (int(s) % 4)) for j, s in enumerate(phase_mask_s) if int(s) % 4 != 0]
+            w_second = pre_phi + w_plain + post_phi
+        else:
+            w_second = list(w_plain)
+        seq = w_plain + [("z", (qm,), None)] + w_second
+
+    if not light_cone:
+        return seq
+
+    # Final backward causal cone of measurement Z_qm
+    cone_m = {qm}
+    pruned_rev = []
+    for op in reversed(seq):
+        if cone_m.intersection(op[1]):
+            pruned_rev.append(op)
+            cone_m.update(op[1])
+    return list(reversed(pruned_rev))
+
+
+def _su2_from_u1(G: np.ndarray) -> Tuple[float, float, float, np.ndarray]:
+    alpha = cmath.phase(G[0, 0])
+    gamma = cmath.phase(G[3, 3])
+    sub = G[1:3, 1:3]
+    det = np.linalg.det(sub)
+    beta = 0.5 * cmath.phase(det)
+    V_su2 = sub / np.sqrt(det)
+    return alpha, beta, gamma, V_su2
+
+
+def compile_ops_to_trapped_ion(
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    n_qubits: int,
+    fuse_1q: bool = True,
+) -> List[Tuple[str, Tuple[int, ...], Any]]:
+    """Transpile U(1) echo ops to native trapped-ion {x, z, u3, rzz} instructions."""
+    native: List[Tuple[str, Tuple[int, ...], Any]] = []
+    pending_1q: List[Optional[np.ndarray]] = [None] * n_qubits
+
+    def flush(w: int) -> None:
+        if pending_1q[w] is not None:
+            mat = pending_1q[w]
+            pending_1q[w] = None
+            if np.linalg.norm(mat - np.exp(1j * cmath.phase(mat[0, 0])) * I2) > 1e-11:
+                native.append(("u3", (w,), matrix_to_u3(mat)))
+
+    def push_1q(w: int, U: np.ndarray) -> None:
+        if not fuse_1q:
+            native.append(("u3", (w,), matrix_to_u3(U)))
+        else:
+            pending_1q[w] = U if pending_1q[w] is None else (U @ pending_1q[w])
+
+    for kind, qs, payload in ops:
+        if kind == "rz":
+            push_1q(qs[0], rz_mat(float(payload)))
+        elif kind == "x":
+            push_1q(qs[0], PX)
+        elif kind == "z":
+            push_1q(qs[0], PZ)
+        elif kind == "u3":
+            push_1q(qs[0], u3_mat(*payload))
+        elif kind == "u1":
+            alpha, beta, gamma, V_su2 = _su2_from_u1(payload)
+            for nk, nqs, npay in u1_to_native_trapped_ion(alpha, beta, gamma, V_su2, (qs[0], qs[1])):
+                if nk == "u3":
+                    push_1q(nqs[0], u3_mat(*npay))
+                elif nk == "rzz":
+                    flush(nqs[0])
+                    flush(nqs[1])
+                    native.append(("rzz", nqs, npay))
+        elif kind == "rzz":
+            flush(qs[0])
+            flush(qs[1])
+            native.append(("rzz", qs, float(payload)))
+        else:
+            raise ValueError(f"Unsupported op kind={kind}")
+
+    for w in range(n_qubits):
+        flush(w)
+    return native
+
+
+# ==============================================================================
+# OpenQASM 2 I/O & Exact U(1) Symmetry-Gauge Recovery for {u3, rzz} Circuits
+# ==============================================================================
+
+_QASM_CONSTS = {"pi": math.pi}
+
+
+def _eval_angle(expr: str) -> float:
+    return float(eval(expr.strip(), {"__builtins__": {}}, _QASM_CONSTS))  # noqa: S307
+
+
+def export_split_qasm(
+    native_ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    graph: Dict[str, Any],
+    out_dir: Path,
+    k_order: int = 2,
+    t_cycles: int = 0,
+    z_psi: int = 1,
+    qs: Optional[Sequence[int]] = None,
+) -> Path:
+    """Export split OpenQASM 2 circuit matching Zenodo ``10.5281/zenodo.24906483``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    N = graph["n_qubits"]
+    q_list = list(qs) if qs is not None else list(range(N if z_psi == 1 else N + 1))
+
+    body_lines = ["OPENQASM 2.0;", 'include "qelib1.inc";', f"qreg q[{N}];"]
+    for kind, wires, payload in native_ops:
+        if kind == "u3":
+            th, ph, la = payload
+            body_lines.append(f"u3({th:.16g},{ph:.16g},{la:.16g}) q[{wires[0]}];")
+        elif kind == "rzz":
+            body_lines.append(f"rzz({float(payload):.16g}) q[{wires[0]}],q[{wires[1]}];")
+        elif kind == "rz":
+            body_lines.append(f"rz({float(payload):.16g}) q[{wires[0]}];")
+        elif kind == "x":
+            body_lines.append(f"x q[{wires[0]}];")
+        elif kind == "z":
+            body_lines.append(f"z q[{wires[0]}];")
+    (out_dir / "body.qasm").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+    meta_charges = {}
+    for q in q_list:
+        if q == N and z_psi == 1:
+            continue
+        cq = charge_qubits_for_q(graph, q, z_psi=z_psi)
+        meta_charges[str(q)] = {"charge_qubits": cq}
+        l1 = ["OPENQASM 2.0;", 'include "qelib1.inc";', f"qreg q[{N}];"]
+        for w in cq:
+            l1.append(f"x q[{w}];")
+        (out_dir / f"layer1_q{q:02d}.qasm").write_text("\n".join(l1) + "\n", encoding="utf-8")
+
+    meta = {
+        "n_qubits": N,
+        "qm": graph["qm"],
+        "qb": graph["qb"],
+        "k": k_order,
+        "t": t_cycles,
+        "degree": graph["degree"],
+        "topology": graph["topology"],
+        "z_psi": z_psi,
+        "rzz_count": sum(1 for k, _, _ in native_ops if k == "rzz"),
+        "u3_count": sum(1 for k, _, _ in native_ops if k == "u3"),
+        "charges": meta_charges,
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return out_dir
+
+
+def parse_qasm_ops(qasm_text: str) -> Tuple[int, List[Tuple[str, Tuple[int, ...], Any]]]:
+    """Parse OpenQASM 2 body/layer text into (n_qubits, op list)."""
+    n_qubits = 0
+    ops: List[Tuple[str, Tuple[int, ...], Any]] = []
+    for raw in qasm_text.splitlines():
+        ln = raw.split("//", 1)[0].strip()
+        if not ln or ln.startswith(("OPENQASM", "include", "creg", "barrier")):
+            continue
+        m_qreg = re.match(r"qreg\s+q\[(\d+)\]\s*;", ln)
+        if m_qreg:
+            n_qubits = max(n_qubits, int(m_qreg.group(1)))
+            continue
+        m_u3 = re.match(r"u(?:3)?\(([^)]+)\)\s+q\[(\d+)\]\s*;", ln)
+        if m_u3:
+            args = tuple(_eval_angle(x) for x in m_u3.group(1).split(","))
+            if len(args) != 3:
+                raise ValueError(f"Expected 3 args in {ln}")
+            ops.append(("u3", (int(m_u3.group(2)),), args))
+            continue
+        m_1q = re.match(r"(rz|rx|ry)\(([^)]+)\)\s+q\[(\d+)\]\s*;", ln)
+        if m_1q:
+            gname, ang, w = m_1q.group(1), _eval_angle(m_1q.group(2)), int(m_1q.group(3))
+            if gname == "rz":
+                ops.append(("u3", (w,), (0.0, 0.0, ang)))
+            elif gname == "rx":
+                ops.append(("u3", (w,), (ang, -math.pi / 2.0, math.pi / 2.0)))
+            else:
+                ops.append(("u3", (w,), (ang, 0.0, 0.0)))
+            continue
+        m_p1 = re.match(r"(x|y|z|h|s|sdg|t|tdg)\s+q\[(\d+)\]\s*;", ln)
+        if m_p1:
+            gname, w = m_p1.group(1), int(m_p1.group(2))
+            if gname == "x":
+                ops.append(("x", (w,), None))
+            elif gname == "z":
+                ops.append(("z", (w,), None))
+            elif gname == "y":
+                ops.append(("u3", (w,), (math.pi, math.pi / 2.0, math.pi / 2.0)))
+            elif gname == "h":
+                ops.append(("u3", (w,), (math.pi / 2.0, 0.0, math.pi)))
+            elif gname == "s":
+                ops.append(("u3", (w,), (0.0, 0.0, math.pi / 2.0)))
+            elif gname == "sdg":
+                ops.append(("u3", (w,), (0.0, 0.0, -math.pi / 2.0)))
+            elif gname == "t":
+                ops.append(("u3", (w,), (0.0, 0.0, math.pi / 4.0)))
+            elif gname == "tdg":
+                ops.append(("u3", (w,), (0.0, 0.0, -math.pi / 4.0)))
+            continue
+        m_rzz = re.match(r"rzz\(([^)]+)\)\s+q\[(\d+)\]\s*,\s*q\[(\d+)\]\s*;", ln)
+        if m_rzz:
+            th = _eval_angle(m_rzz.group(1))
+            i, j = int(m_rzz.group(2)), int(m_rzz.group(3))
+            ops.append(("rzz", (min(i, j), max(i, j)), th))
+            continue
+        raise ValueError(f"Unsupported OpenQASM 2 instruction: {ln}")
+    return n_qubits, ops
+
+
+def _diag_to_z(H: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    vals, vecs = np.linalg.eigh(H)
+    L = np.column_stack([vecs[:, 1], vecs[:, 0]])
+    return L, vals
+
+
+def _try_u1_block(K: np.ndarray, Pi: np.ndarray, Pj: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    Gtilde = K @ np.kron(Pi, Pj)
+    M = Gtilde @ ZTOT @ Gtilde.conj().T
+    M4 = M.reshape(2, 2, 2, 2)
+    Hi = 0.5 * np.trace(M4, axis1=1, axis2=3)
+    Hj = 0.5 * np.trace(M4, axis1=0, axis2=2)
+    Li, vi = _diag_to_z(Hi)
+    Lj, vj = _diag_to_z(Hj)
+    if (
+        abs(vi[1] - 1.0) < 1e-6
+        and abs(vi[0] + 1.0) < 1e-6
+        and abs(vj[1] - 1.0) < 1e-6
+        and abs(vj[0] + 1.0) < 1e-6
+    ):
+        Gsym = np.kron(Li.conj().T, Lj.conj().T) @ Gtilde
+        if np.linalg.norm(Gsym @ ZTOT - ZTOT @ Gsym) < 1e-6:
+            return Li, Lj, Gsym
+    return None
+
+
+def recover_u1_blocks_from_ops(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+) -> Tuple[List[Tuple[str, Tuple[int, int], np.ndarray]], List[np.ndarray]]:
+    """Recover U(1)-conserving 2Q blocks and <= 2 dQ=+-1 butterfly blocks from transpiled ops.
+
+    Follows wire gauge frames P_w in U(2) through consecutive DAG pairs (i, j) so that
+    arbitrary Qiskit-compiled ``{u3, rzz}`` OTOC circuits (like BlueQubit's Zenodo N34/N64
+    circuits) execute identically in strict Hamming-weight sectors without ever populating
+    off-sector states.
+    """
+    N = int(n_qubits)
+    pending = [I2.copy() for _ in range(N)]
+    active: List[Optional[Tuple[int, int]]] = [None] * N
+    pair_U: Dict[Tuple[int, int], np.ndarray] = {}
+    blocks: List[Tuple[Tuple[int, int], np.ndarray]] = []
+
+    def close_w(w: int) -> None:
+        p = active[w]
+        if p is not None:
+            blocks.append((p, pair_U.pop(p)))
+            active[p[0]] = None
+            active[p[1]] = None
+
+    for kind, qs, payload in ops:
+        if kind in ("u3", "rz", "x", "z"):
+            w = qs[0]
+            if kind == "u3":
+                mat = u3_mat(*payload)
+            elif kind == "rz":
+                mat = rz_mat(float(payload))
+            elif kind == "x":
+                mat = PX
+            else:
+                mat = PZ
+            pending[w] = mat @ pending[w]
+        elif kind == "rzz":
+            i, j = min(qs[0], qs[1]), max(qs[0], qs[1])
+            p = (i, j)
+            if active[i] != p:
+                close_w(i)
+            if active[j] != p:
+                close_w(j)
+            Uloc = np.kron(pending[i], pending[j])
+            pending[i] = I2.copy()
+            pending[j] = I2.copy()
+            if p not in pair_U:
+                active[i] = active[j] = p
+                pair_U[p] = rzz_mat(float(payload)) @ Uloc
+            else:
+                pair_U[p] = rzz_mat(float(payload)) @ Uloc @ pair_U[p]
+        elif kind == "u1":
+            i, j = qs[0], qs[1]
+            # Order preserved relative to G = payload on (i, j)
+            close_w(i)
+            close_w(j)
+            Uloc = np.kron(pending[i], pending[j])
+            pending[i] = I2.copy()
+            pending[j] = I2.copy()
+            Gmat = payload if qs[0] < qs[1] else np.kron(I2, I2)  # swap if needed
+            if qs[0] > qs[1]:
+                perm = [0, 2, 1, 3]
+                Gmat = payload[np.ix_(perm, perm)]
+            blocks.append(((min(i, j), max(i, j)), Gmat @ Uloc))
+        else:
+            raise ValueError(f"Unsupported op kind={kind}")
+
+    for w in range(N):
+        close_w(w)
+
+    P = [I2.copy() for _ in range(N)]
+    sym_blocks: List[Tuple[str, Tuple[int, int], np.ndarray]] = []
+    for idx, ((i, j), K) in enumerate(blocks):
+        res = _try_u1_block(K, P[i], P[j])
+        if res is not None:
+            Li, Lj, Gsym = res
+            P[i], P[j] = Li, Lj
+            sym_blocks.append(("u1", (i, j), Gsym))
+            continue
+
+        # Butterfly dQ = +-1 block: Gtilde (Z x Z) Gtilde^dag = -(Li Z Li^dag) x (Lj Z Lj^dag)
+        Gtilde = K @ np.kron(P[i], P[j])
+        negW4 = (-(Gtilde @ ZZ @ Gtilde.conj().T)).reshape(2, 2, 2, 2)
+        best_Hi, best_norm = None, 0.0
+        for pj in (I2, PX, PY, PZ):
+            sl = 0.5 * np.einsum("aubv,vu->ab", negW4, pj)
+            for ph in (1.0, 1.0j):
+                cand = 0.5 * (sl / ph + (sl / ph).conj().T)
+                nm = float(np.linalg.norm(cand))
+                if nm > best_norm:
+                    best_norm = nm
+                    best_Hi = cand
+        assert best_Hi is not None
+        Li0, _ = _diag_to_z(best_Hi)
+        Hi_u = Li0 @ PZ @ Li0.conj().T
+        Hj_u = 0.5 * np.einsum("ba,aubv->uv", Hi_u, negW4)
+        Lj0, _ = _diag_to_z(Hj_u)
+
+        chosen = None
+        for fi, fj in ((I2, I2), (PX, PX), (I2, PX), (PX, I2)):
+            Li = Li0 @ fi
+            Lj = Lj0 @ fj
+            Gsym = np.kron(Li.conj().T, Lj.conj().T) @ Gtilde
+            if (
+                np.max(np.abs(Gsym[np.ix_([0, 3], [0, 3])])) > 1e-6
+                or np.max(np.abs(Gsym[np.ix_([1, 2], [1, 2])])) > 1e-6
+            ):
+                continue
+            Ptest = list(P)
+            Ptest[i] = Li
+            Ptest[j] = Lj
+            valid = True
+            for w in (i, j):
+                for idx2 in range(idx + 1, len(blocks)):
+                    (i2, j2), K2 = blocks[idx2]
+                    if w in (i2, j2):
+                        if _try_u1_block(K2, Ptest[i2], Ptest[j2]) is None:
+                            valid = False
+                        break
+            if valid:
+                chosen = (Li, Lj, Gsym)
+                break
+        if chosen is None:
+            raise RuntimeError(f"Failed U(1)+butterfly gauge recovery at block {idx} {(i, j)}")
+        Li, Lj, Gsym = chosen
+        P[i], P[j] = Li, Lj
+        sym_blocks.append(("dq1", (i, j), Gsym))
+
+    U_final = [pending[w] @ P[w] for w in range(N)]
+    return sym_blocks, U_final
+
+
+# ==============================================================================
+# Simulation Backends
+# ==============================================================================
+
+def _need_qrack() -> None:
+    if not HAVE_QRACK:
+        sys.exit(f"PyQrack not importable: {_QRACK_ERR}")
+
+
+def _make_qrack_sim(
+    n_qubits: int,
+    gpu: bool = False,
+    bdd: bool = False,
+    sdrp: float = 0.0,
+) -> "QrackSimulator":
+    """Construct QrackSimulator matching timemachine_qrack (no TensorNetwork on folds)."""
+    _need_qrack()
+    sim = QrackSimulator.__new__(QrackSimulator)
+    sim.is_pure_stabilizer = False
+    sd = not bdd
+    sim.sid = Qrack.qrack_lib.init_count_type(
+        int(n_qubits),
+        False,       # is_tensor_network (explicitly disabled on deep folded circuits)
+        False,       # is_schmidt_decompose_multi
+        bool(sd),    # is_schmidt_decompose
+        False,       # is_stabilizer_hybrid
+        bool(bdd),   # is_binary_decision_tree
+        True,        # is_paged
+        False,       # noise > 0
+        True,        # is_cpu_gpu_hybrid
+        bool(gpu),   # is_gpu
+        False,       # is_host_pointer
+        False,       # is_sparse
+    )
+    sim._throw_if_error()
+    if sdrp > 0.0:
+        sim.set_sdrp(float(sdrp))
+    return sim
+
+
+def _apply_op_qrack(sim: Any, kind: str, qs: Tuple[int, ...], payload: Any) -> None:
+    if kind == "x":
+        sim.x(qs[0])
+    elif kind == "z":
+        sim.z(qs[0])
+    elif kind == "rz":
+        sim.r(Pauli.PauliZ, float(payload), qs[0])
+    elif kind == "u3":
+        th, ph, la = payload
+        sim.u(qs[0], float(th), float(ph), float(la))
+    elif kind == "rzz":
+        i, j = qs
+        th = float(payload)
+        if hasattr(sim, "phase_parity"):
+            sim.phase_parity(th, [i, j])
+        else:
+            sim.mcx([i], j)
+            sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
+            sim.mcx([i], j)
+    elif kind == "u1":
+        # Execute via native {u3, rzz} or decomposed gate
+        alpha, beta, gamma, V_su2 = _su2_from_u1(payload)
+        for nk, nqs, npay in u1_to_native_trapped_ion(alpha, beta, gamma, V_su2, (qs[0], qs[1])):
+            _apply_op_qrack(sim, nk, nqs, npay)
+    else:
+        raise ValueError(f"Unsupported gate op {kind} for PyQrack")
+
+
+def run_otoc_qrack(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    init_qubits: Sequence[int],
+    qm: int,
+    z_psi: int = 1,
+    engine: str = "qrack",
+    gpu: bool = False,
+    sdrp: float = 0.0,
+    bonds: int = 4,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Run OTOC circuit on PyQrack (qrack / qbdd / sdrp / bridge)."""
+    _need_qrack()
+    t0 = time.perf_counter()
+    meta_extra: Dict[str, Any] = {}
+
+    if engine == "bridge":
+        half = n_qubits // 2
+        if n_qubits % 2 != 0:
+            raise ValueError("bridge engine requires even n_qubits across 2 patches")
+        # Reindex wires so patch 0 holds qm side and patch 1 holds the other half
+        sim: Any = QrackBridge(
+            n_qubits,
+            max_bonds=int(bonds),
+            patches=2,
+            seed=int(seed),
+            is_tensor_network=False,
+            is_schmidt_decompose=True,
+            is_gpu=bool(gpu),
+        )
+        for q in init_qubits:
+            sim.x(q)
+        for kind, qs, payload in ops:
+            if kind == "u1":
+                alpha, beta, gamma, V_su2 = _su2_from_u1(payload)
+                for nk, nqs, npay in u1_to_native_trapped_ion(alpha, beta, gamma, V_su2, (qs[0], qs[1])):
+                    _apply_bridge_op(sim, nk, nqs, npay)
+            else:
+                _apply_bridge_op(sim, kind, qs, payload)
+        exp_z = 1.0 - 2.0 * float(sim.prob(qm))
+        meta_extra = {
+            "bonds": int(bonds),
+            "truncations": int(sim.truncations),
+            "peak_bonds": int(sim.peak_bonds),
+            "fidelity_estimate": float(sim.fidelity_estimate),
+        }
+    else:
+        bdd = engine == "qbdd"
+        eff_sdrp = float(sdrp) if engine == "sdrp" else 0.0
+        sim = _make_qrack_sim(n_qubits, gpu=gpu, bdd=bdd, sdrp=eff_sdrp)
+        for q in init_qubits:
+            sim.x(q)
+        for kind, qs, payload in ops:
+            _apply_op_qrack(sim, kind, qs, payload)
+        exp_z = 1.0 - 2.0 * float(sim.prob(qm))
+        if engine == "sdrp" and hasattr(sim, "get_unitary_fidelity"):
+            meta_extra["unitary_fidelity"] = float(sim.get_unitary_fidelity())
+
+    dt = time.perf_counter() - t0
+    return {
+        "engine": engine,
+        "val": float(z_psi) * exp_z,
+        "exp_z": float(exp_z),
+        "seconds": round(dt, 4),
+        **meta_extra,
+    }
+
+
+def _apply_bridge_op(sim: "QrackBridge", kind: str, qs: Tuple[int, ...], payload: Any) -> None:
+    if kind == "x":
+        sim.x(qs[0])
+    elif kind == "z":
+        sim.z(qs[0])
+    elif kind == "rz":
+        th = float(payload)
+        sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], qs[0])
+    elif kind == "u3":
+        th, ph, la = payload
+        sim.u(qs[0], float(th), float(ph), float(la))
+    elif kind == "rzz":
+        i, j = qs
+        th = float(payload)
+        if sim.patch_of(i) != sim.patch_of(j):
+            with sim.deferred():
+                sim.mcx([i], j)
+                sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
+                sim.mcx([i], j)
+        else:
+            sim.mcx([i], j)
+            sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
+            sim.mcx([i], j)
+    else:
+        raise ValueError(f"Unsupported bridge op {kind}")
+
+
+def run_otoc_sector_native(
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    init_qubits: Sequence[int],
+    qm: int,
+    z_psi: int = 1,
+    n_qubits: int = 0,
+    amp_tol: float = 1e-13,
+) -> Dict[str, Any]:
+    """Run exact U(1) + X_B sparse sector statevector natively on native ops."""
+    t0 = time.perf_counter()
+    init_mask = 0
+    for q in init_qubits:
+        init_mask |= 1 << int(q)
+    masks = np.array([init_mask], dtype=np.uint64)
+    amps = np.array([1.0 + 0.0j], dtype=np.complex128)
+    peak = 1
+
+    # Convert to canonical sorted 2Q blocks + Z/X updates when only rz, x, z, u1 occur
+    for kind, qs, payload in ops:
+        if kind == "rz":
+            bit = (masks & np.uint64(1 << qs[0])) != 0
+            th = float(payload)
+            amps = amps * np.where(bit, cmath.exp(0.5j * th), cmath.exp(-0.5j * th))
+        elif kind == "z":
+            bit = (masks & np.uint64(1 << qs[0])) != 0
+            amps = np.where(bit, -amps, amps)
+        elif kind == "x":
+            masks = masks ^ np.uint64(1 << qs[0])
+            order = np.argsort(masks, kind="mergesort")
+            masks = masks[order]
+            amps = amps[order]
+        elif kind == "u1":
+            i, j = qs
+            G = payload
+            bi = np.uint64(1 << i)
+            bj = np.uint64(1 << j)
+            vi = (masks & bi) != 0
+            vj = (masks & bj) != 0
+            m00 = (~vi) & (~vj)
+            m11 = vi & vj
+            m01 = (~vi) & vj
+            m10 = vi & (~vj)
+            ms = [masks[m00], masks[m11]]
+            as_ = [G[0, 0] * amps[m00], G[3, 3] * amps[m11]]
+            base_mid = masks & ~(bi | bj)
+            if np.any(m01):
+                b01 = base_mid[m01]
+                a01 = amps[m01]
+                ms.extend([b01 | bj, b01 | bi])
+                as_.extend([G[1, 1] * a01, G[2, 1] * a01])
+            if np.any(m10):
+                b10 = base_mid[m10]
+                a10 = amps[m10]
+                ms.extend([b10 | bj, b10 | bi])
+                as_.extend([G[1, 2] * a10, G[2, 2] * a10])
+            masks, amps = _coalesce_sorted(ms, as_, amp_tol)
+            if masks.size > peak:
+                peak = int(masks.size)
+        else:
+            # Fallback to recovered {u3, rzz} path if mixed gates supplied
+            if n_qubits <= 0:
+                raise ValueError("n_qubits required for mixed {u3, rzz} ops")
+            sym, u_final = recover_u1_blocks_from_ops(n_qubits, ops)
+            return run_otoc_sector_sym(sym, u_final, init_qubits, qm, z_psi=z_psi, amp_tol=amp_tol)
+
+    dt = time.perf_counter() - t0
+    bit_qm = (masks & np.uint64(1 << qm)) != 0
+    prob_sq = amps.real ** 2 + amps.imag ** 2
+    exp_z = float(np.sum(np.where(bit_qm, -1.0, 1.0) * prob_sq))
+    norm = float(np.sum(prob_sq))
+    return {
+        "engine": "sector",
+        "val": float(z_psi) * exp_z,
+        "exp_z": float(exp_z),
+        "peak_states": peak,
+        "final_states": int(masks.size),
+        "norm": norm,
+        "seconds": round(dt, 4),
+    }
+
+
+def _coalesce_sorted(
+    ms: Sequence[np.ndarray],
+    as_: Sequence[np.ndarray],
+    amp_tol: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if not ms:
+        return np.empty(0, dtype=np.uint64), np.empty(0, dtype=np.complex128)
+    cat_m = np.concatenate(ms)
+    if cat_m.size == 0:
+        return cat_m, np.empty(0, dtype=np.complex128)
+    cat_a = np.concatenate(as_)
+    order = np.argsort(cat_m, kind="mergesort")
+    cat_m = cat_m[order]
+    cat_a = cat_a[order]
+    change = np.empty(cat_m.size, dtype=bool)
+    change[0] = True
+    change[1:] = cat_m[1:] != cat_m[:-1]
+    starts = np.flatnonzero(change)
+    masks = cat_m[starts]
+    amps = np.add.reduceat(cat_a, starts)
+    nz = (amps.real ** 2 + amps.imag ** 2) > (amp_tol * amp_tol)
+    return masks[nz], amps[nz]
+
+
+def run_otoc_sector_sym(
+    sym_blocks: Sequence[Tuple[str, Tuple[int, int], np.ndarray]],
+    u_final: Sequence[np.ndarray],
+    init_qubits: Sequence[int],
+    qm: int,
+    z_psi: int = 1,
+    amp_tol: float = 1e-13,
+) -> Dict[str, Any]:
+    """Execute recovered (u1, dq1) block sequence in sparse sorted uint64 basis."""
+    t0 = time.perf_counter()
+    init_mask = 0
+    for q in init_qubits:
+        init_mask |= 1 << int(q)
+    masks = np.array([init_mask], dtype=np.uint64)
+    amps = np.array([1.0 + 0.0j], dtype=np.complex128)
+    peak = 1
+
+    for kind, (i, j), G in sym_blocks:
+        bi = np.uint64(1 << i)
+        bj = np.uint64(1 << j)
+        col = (((masks & bi) != 0).astype(np.int64) << 1) | ((masks & bj) != 0).astype(np.int64)
+        base = masks & ~(bi | bj)
+        ms: List[np.ndarray] = []
+        as_: List[np.ndarray] = []
+        if kind == "u1":
+            m00, m11, m01, m10 = col == 0, col == 3, col == 1, col == 2
+            ms.extend([masks[m00], masks[m11]])
+            as_.extend([G[0, 0] * amps[m00], G[3, 3] * amps[m11]])
+            if np.any(m01):
+                b01, a01 = base[m01], amps[m01]
+                ms.extend([b01 | bj, b01 | bi])
+                as_.extend([G[1, 1] * a01, G[2, 1] * a01])
+            if np.any(m10):
+                b10, a10 = base[m10], amps[m10]
+                ms.extend([b10 | bj, b10 | bi])
+                as_.extend([G[1, 2] * a10, G[2, 2] * a10])
+        else:
+            for c_val, rows in ((0, (1, 2)), (1, (0, 3)), (2, (0, 3)), (3, (1, 2))):
+                sel = col == c_val
+                if not np.any(sel):
+                    continue
+                bsel, asel = base[sel], amps[sel]
+                for r in rows:
+                    g = G[r, c_val]
+                    if abs(g) > 1e-13:
+                        off = (bi if (r >> 1) else np.uint64(0)) | (bj if (r & 1) else np.uint64(0))
+                        ms.append(bsel | off)
+                        as_.append(g * asel)
+        masks, amps = _coalesce_sorted(ms, as_, amp_tol)
+        if masks.size > peak:
+            peak = int(masks.size)
+
+    Obs = u_final[qm].conj().T @ PZ @ u_final[qm]
+    if abs(Obs[0, 1]) > 1e-5:
+        raise RuntimeError(f"Recovered final frame on qm={qm} is not diagonal in Z basis: {Obs}")
+    z_sign = float(Obs[0, 0].real)
+    bit_qm = (masks & np.uint64(1 << qm)) != 0
+    prob_sq = amps.real ** 2 + amps.imag ** 2
+    exp_z = float(np.sum(np.where(bit_qm, -z_sign, z_sign) * prob_sq))
+    norm = float(np.sum(prob_sq))
+    dt = time.perf_counter() - t0
+    return {
+        "engine": "sector",
+        "val": float(z_psi) * exp_z,
+        "exp_z": float(exp_z),
+        "peak_states": peak,
+        "final_states": int(masks.size),
+        "norm": norm,
+        "seconds": round(dt, 4),
+    }
+
+
+def _exact_diag_c4_small(
+    n_qubits: int,
+    forward_ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    init_qubits: Sequence[int],
+    qb: int,
+    qm: int,
+    z_psi: int = 1,
+) -> float:
+    """Exact computational-basis dephasing Eq. (160) for C^(4)_diag (batched, N <= 14)."""
+    if n_qubits > 14:
+        raise ValueError("Exact sum-over-all-intermediate-bitstrings helper is limited to N <= 14")
+    # Note: Do not prune W by final Z_M cone when evaluating all basis states |x>,
+    # use B-cone reduction only so W itself is exact.
+    w_ops = build_echo_ops(forward_ops, qb=qb, qm=qm, k_order=1, light_cone=True)
+    # Wait: k_order=1 prunes trailing gates outside cone_M which preserves W^dag Z_M W,
+    # Wait: for W|psi> we also need W itself before Z_M, wait - trailing gates disjoint from qm commute with Z_M!
+    # Keep k=1 B-cone-only W when preparing probs p(x) to match unpruned |W|psi>|!
+    # Build cone_B-reduced W manually so p(x) = |<x|W|psi>|^2 across ALL x is exact:
+    cone_b = {qb}
+    kept_rev = []
+    for op in reversed(forward_ops):
+        if cone_b.intersection(op[1]):
+            kept_rev.append(op)
+            cone_b.update(op[1])
+    kept = list(reversed(kept_rev))
+    w_exact_ops = kept + [("x", (qb,), None)] + [_invert_forward_op(op) for op in reversed(kept)]
+
+    init_mask = 0
+    for q in init_qubits:
+        init_mask |= 1 << int(q)
+
+    dim = 1 << n_qubits
+    idx_all = np.arange(dim)
+
+    def _apply_batch(mat: np.ndarray, ops_list: Sequence[Tuple[str, Tuple[int, ...], Any]]) -> np.ndarray:
+        psi = mat.copy()
+        K = psi.shape[1]
+        for kind, qs, payload in ops_list:
+            if kind == "rz":
+                th = float(payload)
+                bit = ((idx_all >> qs[0]) & 1) != 0
+                ph = np.where(bit, cmath.exp(0.5j * th), cmath.exp(-0.5j * th))
+                psi *= ph[:, None]
+            elif kind == "x":
+                psi = psi[idx_all ^ (1 << qs[0]), :]
+            elif kind == "z":
+                bit = ((idx_all >> qs[0]) & 1) != 0
+                sgn = np.where(bit, -1.0, 1.0)
+                psi *= sgn[:, None]
+            elif kind == "u1":
+                i, j = qs
+                G = payload
+                ten = psi.reshape([2] * n_qubits + [K])
+                ai, aj = n_qubits - 1 - i, n_qubits - 1 - j
+                other = [k for k in range(n_qubits) if k not in (ai, aj)]
+                axes = other + [ai, aj, n_qubits]
+                inv_axes = np.argsort(axes)
+                blk = np.transpose(ten, axes).reshape(-1, 4, K)
+                out_blk = np.einsum("ab,mbk->mak", G, blk, optimize=False)
+                psi = np.transpose(out_blk.reshape([2] * len(other) + [2, 2, K]), inv_axes).reshape(dim, K)
+        return psi
+
+    psi0 = np.zeros((dim, 1), dtype=np.complex128)
+    psi0[init_mask, 0] = 1.0
+    phi1 = _apply_batch(psi0, w_exact_ops)[:, 0]
+    probs = phi1.real ** 2 + phi1.imag ** 2
+    support = np.flatnonzero(probs > 1e-13)
+    if support.size == 0:
+        return 0.0
+
+    E_sup = np.zeros((dim, support.size), dtype=np.complex128)
+    E_sup[support, np.arange(support.size)] = 1.0
+    W_sup = _apply_batch(E_sup, w_ops)
+    z_vec = np.where(((idx_all >> qm) & 1) != 0, -1.0, 1.0)
+    m_xx = z_vec @ (W_sup.real ** 2 + W_sup.imag ** 2)
+    diag_sum = float(np.sum(probs[support] * m_xx))
+    return float(z_psi) * diag_sum
+
+
+# ==============================================================================
+# Subcommands
+# ==============================================================================
+
+def cmd_theory(args: argparse.Namespace) -> None:
+    N = int(args.qubits)
+    rows = []
+    print(f"{'q':>3s} {'nu':>7s} {'C2_inf':>10s} {'C4_inf':>10s} {'C4_diag':>10s} {'C4_off':>10s} {'log10_Dq':>9s}")
+    for q in range(0, N if args.z_psi == 1 else N + 1):
+        if q == 0 and args.z_psi == -1:
+            continue
+        th = exact_u1_otoc_theory(N, q, z_psi=args.z_psi)
+        rows.append(th)
+        if q % max(1, args.step) == 0 or q in (0, 1, 2, N // 2, 50 if N == 64 else -1, N - 2, N - 1):
+            lgd = math.log10(max(1, th["D_q"]))
+            print(
+                f"{q:3d} {th['nu']:7.4f} {th['c2']:10.6f} {th['c4']:10.6f} "
+                f"{th['c4_diag']:10.6f} {th['c4_off']:10.6f} {lgd:9.2f}"
+            )
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with out_p.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                r_ser = {k: v for k, v in r.items() if k != "exact"}
+                fh.write(json.dumps({"cmd": "theory", **r_ser}) + "\n")
+        print(f"Wrote {len(rows)} theory records to {out_p}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+    echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
+
+    q_list = args.charges if args.charges else list(range(args.qubits if args.z_psi == 1 else args.qubits + 1))
+    use_ops: Any = echo_ops
+    if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "bridge"):
+        use_ops = compile_ops_to_trapped_ion(echo_ops, args.qubits)
+
+    if args.export_qasm:
+        nat = compile_ops_to_trapped_ion(echo_ops, args.qubits)
+        export_split_qasm(
+            nat,
+            graph,
+            Path(args.export_qasm),
+            k_order=args.k,
+            t_cycles=args.depth,
+            z_psi=args.z_psi,
+            qs=q_list,
+        )
+        print(f"Exported split OpenQASM 2 to {args.export_qasm} ({sum(1 for x in nat if x[0]=='rzz')} RZZ, {sum(1 for x in nat if x[0]=='u3')} U3)")
+
+    print(
+        f"Circuit N={args.qubits}, t={args.depth}, k={args.k}, topo={args.topology}(d={graph['degree']}), "
+        f"qm={graph['qm']}, qb={graph['qb']}, diam={graph['diameter']}, engine={args.engine}, ops={len(use_ops)}"
+    )
+    print(f"{'q':>3s} {'val':>11s} {'theory':>11s} {'diff':>10s} {'sec':>8s}")
+    for q in q_list:
+        if (q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1):
+            continue
+        init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
+        th = exact_u1_otoc_theory(args.qubits, q, z_psi=args.z_psi)
+        if args.engine == "sector":
+            res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
+        else:
+            res = run_otoc_qrack(
+                args.qubits,
+                use_ops,
+                init_qs,
+                graph["qm"],
+                z_psi=args.z_psi,
+                engine=args.engine,
+                gpu=args.gpu,
+                sdrp=args.sdrp,
+                bonds=args.bonds,
+                seed=args.gate_seed,
+            )
+        th_v = th["c2"] if args.k == 1 else th["c4"]
+        print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
+
+
+def cmd_decomp(args: argparse.Namespace) -> None:
+    """Measure Z_4 random phase-mask diagonal OTOC and compare vs Eq. (160) & Prop B.2.1."""
+    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+    q = args.q
+    init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
+    qm, qb = graph["qm"], graph["qb"]
+
+    echo_full = build_echo_ops(fwd, qb=qb, qm=qm, k_order=2, light_cone=True)
+    res_c4 = run_otoc_qrack(args.qubits, echo_full, init_qs, qm, z_psi=args.z_psi, engine="qrack", gpu=args.gpu)
+    c4_tot = res_c4["val"]
+
+    rng = np.random.default_rng(args.mask_seed)
+    est_vals = []
+    for _ in range(args.masks):
+        mask_s = rng.integers(0, 4, size=args.qubits).tolist()
+        masked_ops = build_echo_ops(fwd, qb=qb, qm=qm, k_order=2, light_cone=True, phase_mask_s=mask_s)
+        est_vals.append(run_otoc_qrack(args.qubits, masked_ops, init_qs, qm, z_psi=args.z_psi, engine="qrack", gpu=args.gpu)["val"])
+
+    diag_mc = float(np.mean(est_vals))
+    diag_se = float(np.std(est_vals, ddof=1) / math.sqrt(len(est_vals))) if len(est_vals) > 1 else 0.0
+    diag_exact = _exact_diag_c4_small(args.qubits, fwd, init_qs, qb=qb, qm=qm, z_psi=args.z_psi)
+    off_exact = c4_tot - diag_exact
+    th = exact_u1_otoc_theory(args.qubits, q, z_psi=args.z_psi)
+
+    print(
+        f"N={args.qubits}, t={args.depth}, q={q}: C4={c4_tot:.6f} (th={th['c4']:.6f}), "
+        f"C4_diag(Z4 MC, M={args.masks})={diag_mc:.6f}+-{diag_se:.6f}, "
+        f"C4_diag(exact Eq.160)={diag_exact:.6f} (th={th['c4_diag']:.6f}), "
+        f"C4_off={off_exact:.6f} (th={th['c4_off']:.6f})"
+    )
+
+
+def _postselect_charge_shots(
+    sim: "QrackSimulator",
+    shots: int,
+    q: int,
+    qm: int,
+    z_psi: int,
+    p_leak_1: float,
+    rng: np.random.Generator,
+) -> Dict[str, Any]:
+    """Sample shots non-destructively from PyQrack statevector, apply asymmetric
+    Helios depolarizing + leakage-to-|1> channel, and post-select |y| in {q-2, q, q+2}."""
+    allowed = {q - 2, q, q + 2}
+    nq = sim.num_qubits()
+    sampled_masks = sim.measure_shots(list(range(nq)), int(shots))
+    raw_z = []
+    kept_z = []
+    for mask in sampled_masks:
+        mask = int(mask)
+        noisy_mask = 0
+        for w in range(nq):
+            b = (mask >> w) & 1
+            if rng.random() < p_leak_1:
+                # In Quantinuum Helios, spontaneous emission/leakage events often read out as |1>
+                b = 1 if (rng.random() < 0.72) else 0
+            if b:
+                noisy_mask |= 1 << w
+        mz = 1.0 if ((noisy_mask >> qm) & 1) == 0 else -1.0
+        raw_z.append(float(z_psi) * mz)
+        if noisy_mask.bit_count() in allowed:
+            kept_z.append(float(z_psi) * mz)
+    return {
+        "raw_mean": float(np.mean(raw_z)),
+        "ps_mean": float(np.mean(kept_z)) if kept_z else float(np.mean(raw_z)),
+        "ps_se": float(np.std(kept_z, ddof=1) / math.sqrt(len(kept_z))) if len(kept_z) > 1 else 0.05,
+        "survival_rate": len(kept_z) / max(1, shots),
+    }
+
+
+def cmd_mitigate(args: argparse.Namespace) -> None:
+    """Simulate Helios charge postselection & 1-parameter tail-anchored LOO shift."""
+    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+    echo_ops = compile_ops_to_trapped_ion(
+        build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=2, light_cone=True),
+        args.qubits,
+    )
+    qm = graph["qm"]
+    rng = np.random.default_rng(args.seed)
+    tail_qs = [0, 1, args.qubits - 2, args.qubits - 1]
+    all_qs = list(range(args.qubits))
+
+    exact_vals, ps_vals, ps_ses, survs = {}, {}, {}, {}
+    for q in all_qs:
+        init_qs = charge_qubits_for_q(graph, q, z_psi=1)
+        sim = _make_qrack_sim(args.qubits, gpu=args.gpu)
+        for wire in init_qs:
+            sim.x(wire)
+        for kind, qs_op, payload in echo_ops:
+            _apply_op_qrack(sim, kind, qs_op, payload)
+        exact_vals[q] = 1.0 - 2.0 * float(sim.prob(qm))
+        shots_res = _postselect_charge_shots(sim, args.shots, q=q, qm=qm, z_psi=1, p_leak_1=args.leakage, rng=rng)
+        ps_vals[q] = shots_res["ps_mean"]
+        ps_ses[q] = shots_res["ps_se"]
+        survs[q] = shots_res["survival_rate"]
+
+    # 1-parameter LOO-calibrated shift using tail calibration sectors
+    residuals = [exact_vals[q] - ps_vals[q] for q in tail_qs]
+    weights = [1.0 / max(1e-6, ps_ses[q] ** 2) for q in tail_qs]
+    b_shift = sum(w * r for w, r in zip(weights, residuals)) / sum(weights)
+    print(f"Helios mitigation simulation (N={args.qubits}, t={args.depth}, p_leak={args.leakage}, shots={args.shots}, tail={tail_qs}):")
+    print(f"Calibrated additive shift b = {b_shift:+.4f}")
+    print(f"{'q':>3s} {'exact':>9s} {'ps_raw':>9s} {'mitigated':>9s} {'surv%':>7s}")
+    for q in all_qs:
+        mit = max(-1.0, min(1.0, ps_vals[q] + b_shift))
+        print(f"{q:3d} {exact_vals[q]:9.5f} {ps_vals[q]:9.5f} {mit:9.5f} {100*survs[q]:7.1f}")
+
+
+def _open_zenodo_source(args: argparse.Namespace):
+    if args.dir:
+        base = Path(args.dir)
+        return None, base
+    zip_path = Path(args.zip) if args.zip else Path("/tmp/bq_u1_otoc_circuits.zip")
+    if args.download and not zip_path.exists():
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading {DEFAULT_ZENODO_URL} -> {zip_path} ...")
+        urllib.request.urlretrieve(DEFAULT_ZENODO_URL, zip_path)
+    if not zip_path.exists():
+        raise FileNotFoundError(
+            f"Zenodo archive not found at {zip_path}. Pass --zip PATH, --dir DIR, or --download."
+        )
+    zf = zipfile.ZipFile(zip_path, "r")
+    return zf, None
+
+
+def _read_zenodo_text(zf: Optional[zipfile.ZipFile], base: Optional[Path], rel_path: str) -> str:
+    if zf is not None:
+        return zf.read(f"u1_otoc_circuits/{rel_path}").decode("utf-8")
+    assert base is not None
+    return (base / rel_path).read_text(encoding="utf-8")
+
+
+def cmd_zenodo(args: argparse.Namespace) -> None:
+    """Validate against official BlueQubit Zenodo dataset (10.5281/zenodo.24906483)."""
+    zf, base = _open_zenodo_source(args)
+    try:
+        vals_csv = _read_zenodo_text(zf, base, "N34_seed11685/values.csv").splitlines()
+        ref_map: Dict[Tuple[str, int, int], Tuple[float, str]] = {}
+        for ln in vals_csv[1:]:
+            parts = ln.strip().split(",")
+            if len(parts) == 5:
+                ref_map[(parts[0], int(parts[1]), int(parts[2]))] = (float(parts[3]), parts[4])
+
+        n34_meta = json.loads(_read_zenodo_text(zf, base, "N34_seed11685/meta.json"))
+        n64_meta = json.loads(_read_zenodo_text(zf, base, "N64_t14_seed11685/meta.json"))
+
+        out_rows = []
+        n34_qs = args.n34_charges if args.n34_charges else [0, 1, 2, 32, 33]
+        print("=== Zenodo N34_seed11685 Validation vs values.csv ===")
+        print(f"{'order':>5s} {'t':>3s} {'q':>3s} {'engine':>8s} {'computed':>11s} {'ref_csv':>11s} {'abs_err':>10s} {'ref_backend'}")
+        for order, t_val in (("C2", 10), ("C4", 10), ("C4", 12), ("C4", 50)):
+            folder = f"{order}_t{t_val}"
+            c_meta = n34_meta["circuits"][folder] if "circuits" in n34_meta and folder in n34_meta["circuits"] else n34_meta
+            qm34 = int(c_meta.get("qm", 0))
+            body_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/body.qasm")
+            n_q, ops = parse_qasm_ops(body_text)
+            sym_blocks, u_final = recover_u1_blocks_from_ops(n_q, ops)
+            for q in n34_qs:
+                if order == "C4" and t_val == 50 and q not in (0, 33):
+                    continue
+                l1_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/layer1_q{q:02d}.qasm")
+                init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
+                res = run_otoc_sector_sym(sym_blocks, u_final, init_qs, qm34, z_psi=1)
+                ref_val, ref_eng = ref_map[(order, t_val, q)]
+                err = abs(res["val"] - ref_val)
+                print(
+                    f"{order:>5s} {t_val:3d} {q:3d} {'sector':>8s} {res['val']:11.8f} {ref_val:11.8f} "
+                    f"{err:10.2e} {ref_eng}"
+                )
+                out_rows.append(
+                    {
+                        "cmd": "zenodo",
+                        "dataset": "N34_seed11685",
+                        "order": order,
+                        "t": t_val,
+                        "q": q,
+                        "val": res["val"],
+                        "ref": ref_val,
+                        "abs_err": err,
+                        "ref_backend": ref_eng,
+                        "peak_states": res["peak_states"],
+                        "seconds": res["seconds"],
+                    }
+                )
+
+        print("\n=== Zenodo N64_t14_seed11685 Exact Calibration Tails (Helios circuit) ===")
+        n64_body = _read_zenodo_text(zf, base, "N64_t14_seed11685/body.qasm")
+        n64_q, ops64 = parse_qasm_ops(n64_body)
+        sym64, uf64 = recover_u1_blocks_from_ops(n64_q, ops64)
+        n64_qs = args.n64_charges if args.n64_charges else [0, 1, 2, 62, 63]
+        print(f"{'q':>3s} {'exact_C4':>11s} {'C4_inf(th)':>11s} {'peak_states':>12s} {'sec':>8s}")
+        for q in n64_qs:
+            l1_text = _read_zenodo_text(zf, base, f"N64_t14_seed11685/layer1_q{q:02d}.qasm")
+            init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
+            res = run_otoc_sector_sym(sym64, uf64, init_qs, n64_meta["qm"], z_psi=1)
+            th = exact_u1_otoc_theory(64, q, z_psi=1)
+            print(f"{q:3d} {res['val']:11.8f} {th['c4']:11.8f} {res['peak_states']:12d} {res['seconds']:8.3f}")
+            out_rows.append(
+                {
+                    "cmd": "zenodo",
+                    "dataset": "N64_t14_seed11685",
+                    "order": "C4",
+                    "t": 14,
+                    "q": q,
+                    "val": res["val"],
+                    "c4_inf": th["c4"],
+                    "peak_states": res["peak_states"],
+                    "seconds": res["seconds"],
+                }
+            )
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with out_p.open("w", encoding="utf-8") as fh:
+                for row in out_rows:
+                    fh.write(json.dumps(row) + "\n")
+    finally:
+        if zf is not None:
+            zf.close()
+
+
+def cmd_feasibility(args: argparse.Namespace) -> None:
+    """Run multi-engine PyQrack trapped-ion OTOC feasibility campaign -> JSONL."""
+    _need_qrack()
+    t_start = time.perf_counter()
+    records: List[Dict[str, Any]] = []
+
+    # 1. Exact closed-form rational curves for N=64 (Panel A)
+    for q in range(64):
+        th = exact_u1_otoc_theory(64, q, z_psi=1)
+        th_clean = {k: v for k, v in th.items() if k != "exact"}
+        records.append({"section": "theory_N64", **th_clean})
+
+    # 2. Approach to Haar plateau across cycle depths on PyQrack (Panel B: N=10, rrg d=5, 4-seed mean)
+    g10 = build_matching_graph(10, degree=5, topology="rrg", graph_seed=265284248)
+    depth_seeds = (11685, 11686, 11687, 11688)
+    for t_c in (1, 2, 4, 6, 10, 16, 24):
+        vals_by_q: Dict[int, List[float]] = {1: [], 5: [], 8: []}
+        sec_by_q: Dict[int, float] = {1: 0.0, 5: 0.0, 8: 0.0}
+        for sd in depth_seeds:
+            fwd = sample_forward_cycle_ops(10, t_c, g10, gate_seed=sd)
+            ops_red = compile_ops_to_trapped_ion(
+                build_echo_ops(fwd, qb=g10["qb"], qm=g10["qm"], k_order=2, light_cone=True),
+                10,
+            )
+            for q in (1, 5, 8):
+                init_qs = charge_qubits_for_q(g10, q, z_psi=1)
+                res = run_otoc_qrack(10, ops_red, init_qs, g10["qm"], z_psi=1, engine="qrack", gpu=args.gpu)
+                vals_by_q[q].append(res["val"])
+                sec_by_q[q] += res["seconds"]
+        for q in (1, 5, 8):
+            th10 = exact_u1_otoc_theory(10, q, z_psi=1)
+            arr = np.asarray(vals_by_q[q], dtype=float)
+            records.append(
+                {
+                    "section": "depth_convergence",
+                    "N": 10,
+                    "t": t_c,
+                    "q": q,
+                    "seeds": len(depth_seeds),
+                    "c4": float(np.mean(arr)),
+                    "c4_se": float(np.std(arr, ddof=1) / math.sqrt(len(depth_seeds))),
+                    "c4_inf": th10["c4"],
+                    "c4_diag_inf": th10["c4_diag"],
+                    "seconds": round(sec_by_q[q], 4),
+                }
+            )
+
+    # 3. Multi-engine comparison at N=10, t=6: rrg (d=5 expander) vs ring1d (d=2 planar/1D)
+    for topo, deg in (("rrg", 5), ("ring1d", 2)):
+        g_cmp = build_matching_graph(10, degree=deg, topology=topo, graph_seed=265284248)
+        fwd_cmp = sample_forward_cycle_ops(10, 6, g_cmp, gate_seed=11685)
+        ops_raw = build_echo_ops(fwd_cmp, qb=g_cmp["qb"], qm=g_cmp["qm"], k_order=2, light_cone=True)
+        ops_ti = compile_ops_to_trapped_ion(ops_raw, 10)
+        for q in range(10):
+            init_qs = charge_qubits_for_q(g_cmp, q, z_psi=1)
+            ref = run_otoc_qrack(10, ops_ti, init_qs, g_cmp["qm"], engine="qrack", gpu=args.gpu)
+            sec = run_otoc_sector_native(ops_raw, init_qs, g_cmp["qm"], n_qubits=10)
+            qbdd = run_otoc_qrack(10, ops_ti, init_qs, g_cmp["qm"], engine="qbdd", gpu=False)
+            records.append(
+                {
+                    "section": "engine_compare",
+                    "topology": topo,
+                    "N": 10,
+                    "t": 6,
+                    "q": q,
+                    "engine": "sector",
+                    "val": sec["val"],
+                    "ref": ref["val"],
+                    "abs_err": abs(sec["val"] - ref["val"]),
+                    "seconds": sec["seconds"],
+                    "peak_states": sec["peak_states"],
+                }
+            )
+            records.append(
+                {
+                    "section": "engine_compare",
+                    "topology": topo,
+                    "N": 10,
+                    "t": 6,
+                    "q": q,
+                    "engine": "qbdd",
+                    "val": qbdd["val"],
+                    "ref": ref["val"],
+                    "abs_err": abs(qbdd["val"] - ref["val"]),
+                    "seconds": qbdd["seconds"],
+                }
+            )
+            for p_s in (0.05, 0.15):
+                rs = run_otoc_qrack(10, ops_ti, init_qs, g_cmp["qm"], engine="sdrp", sdrp=p_s, gpu=args.gpu)
+                records.append(
+                    {
+                        "section": "engine_compare",
+                        "topology": topo,
+                        "N": 10,
+                        "t": 6,
+                        "q": q,
+                        "engine": f"sdrp_{p_s:.2f}",
+                        "val": rs["val"],
+                        "ref": ref["val"],
+                        "abs_err": abs(rs["val"] - ref["val"]),
+                        "seconds": rs["seconds"],
+                    }
+                )
+            for b_cnt in (1, 2, 3):
+                rb = run_otoc_qrack(10, ops_ti, init_qs, g_cmp["qm"], engine="bridge", bonds=b_cnt, gpu=args.gpu)
+                records.append(
+                    {
+                        "section": "engine_compare",
+                        "topology": topo,
+                        "N": 10,
+                        "t": 6,
+                        "q": q,
+                        "engine": f"bridge_b{b_cnt}",
+                        "val": rb["val"],
+                        "ref": ref["val"],
+                        "abs_err": abs(rb["val"] - ref["val"]),
+                        "seconds": rb["seconds"],
+                        "truncations": rb["truncations"],
+                        "fidelity_estimate": rb["fidelity_estimate"],
+                    }
+                )
+
+    # 4. Z_4 Phase-Mask diagonal decomposition & Helios tail-anchored error mitigation (N=10, t=8)
+    fwd_m = sample_forward_cycle_ops(10, 8, g10, gate_seed=11685)
+    ops_m = compile_ops_to_trapped_ion(
+        build_echo_ops(fwd_m, qb=g10["qb"], qm=g10["qm"], k_order=2, light_cone=True),
+        10,
+    )
+    rng_mask = np.random.default_rng(777)
+    rng_noise = np.random.default_rng(888)
+    tail_qs = [0, 1, 8, 9]
+    ps_store, se_store, ex_store = {}, {}, {}
+    for q in range(10):
+        init_qs = charge_qubits_for_q(g10, q, z_psi=1)
+        sim = _make_qrack_sim(10, gpu=args.gpu)
+        for wire in init_qs:
+            sim.x(wire)
+        for kind, qs_op, payload in ops_m:
+            _apply_op_qrack(sim, kind, qs_op, payload)
+        ex = 1.0 - 2.0 * float(sim.prob(g10["qm"]))
+        d_ex = _exact_diag_c4_small(10, fwd_m, init_qs, qb=g10["qb"], qm=g10["qm"], z_psi=1)
+        z4_vals = []
+        for _ in range(8):
+            ms = rng_mask.integers(0, 4, size=10).tolist()
+            m_ops = compile_ops_to_trapped_ion(
+                build_echo_ops(fwd_m, qb=g10["qb"], qm=g10["qm"], k_order=2, light_cone=True, phase_mask_s=ms),
+                10,
+            )
+            z4_vals.append(run_otoc_qrack(10, m_ops, init_qs, g10["qm"], engine="qrack", gpu=args.gpu)["val"])
+        sres = _postselect_charge_shots(sim, 400, q=q, qm=g10["qm"], z_psi=1, p_leak_1=0.06, rng=rng_noise)
+        ex_store[q] = ex
+        ps_store[q] = sres["ps_mean"]
+        se_store[q] = sres["ps_se"]
+        records.append(
+            {
+                "section": "decomp_mitigate",
+                "N": 10,
+                "t": 8,
+                "q": q,
+                "c4_exact": ex,
+                "c4_diag_exact": d_ex,
+                "c4_off_exact": ex - d_ex,
+                "c4_diag_z4": float(np.mean(z4_vals)),
+                "c4_diag_z4_se": float(np.std(z4_vals, ddof=1) / math.sqrt(len(z4_vals))),
+                "ps_raw": sres["ps_mean"],
+                "ps_se": sres["ps_se"],
+                "survival_rate": sres["survival_rate"],
+            }
+        )
+    w_t = [1.0 / max(1e-6, se_store[q] ** 2) for q in tail_qs]
+    b_shift = sum(w * (ex_store[q] - ps_store[q]) for w, q in zip(w_t, tail_qs)) / sum(w_t)
+    for rec in records:
+        if rec.get("section") == "decomp_mitigate":
+            rec["b_shift"] = b_shift
+            rec["mitigated"] = max(-1.0, min(1.0, rec["ps_raw"] + b_shift))
+
+    # 5. Optional Zenodo N34 / N64 anchors if archive available locally
+    zen_zip = Path(args.zip) if args.zip else Path("/tmp/bq_u1_otoc_circuits.zip")
+    if zen_zip.exists():
+        with zipfile.ZipFile(zen_zip, "r") as zf:
+            n34_meta = json.loads(zf.read("u1_otoc_circuits/N34_seed11685/meta.json").decode("utf-8"))
+            n64_meta = json.loads(zf.read("u1_otoc_circuits/N64_t14_seed11685/meta.json").decode("utf-8"))
+            vals_lines = zf.read("u1_otoc_circuits/N34_seed11685/values.csv").decode("utf-8").splitlines()
+            ref_csv = {}
+            for ln in vals_lines[1:]:
+                ps = ln.strip().split(",")
+                if len(ps) == 5:
+                    ref_csv[(ps[0], int(ps[1]), int(ps[2]))] = (float(ps[3]), ps[4])
+            # N34 C4 vs t at q=0,1,32,33 (fast subset)
+            for t_val in (10, 12):
+                folder = f"C4_t{t_val}"
+                qm34 = int(n34_meta["circuits"][folder]["qm"]) if "circuits" in n34_meta else int(n34_meta.get("qm", 0))
+                n_q, ops34 = parse_qasm_ops(zf.read(f"u1_otoc_circuits/N34_seed11685/{folder}/body.qasm").decode("utf-8"))
+                sym34, uf34 = recover_u1_blocks_from_ops(n_q, ops34)
+                for q in (0, 1, 32, 33):
+                    l1 = zf.read(f"u1_otoc_circuits/N34_seed11685/{folder}/layer1_q{q:02d}.qasm").decode("utf-8")
+                    init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1)]
+                    res = run_otoc_sector_sym(sym34, uf34, init_qs, qm34, z_psi=1)
+                    rv, rb = ref_csv[("C4", t_val, q)]
+                    records.append(
+                        {
+                            "section": "zenodo_n34",
+                            "t": t_val,
+                            "q": q,
+                            "val": res["val"],
+                            "ref_csv": rv,
+                            "ref_backend": rb,
+                            "abs_err": abs(res["val"] - rv),
+                            "seconds": res["seconds"],
+                            "peak_states": res["peak_states"],
+                        }
+                    )
+            # N64 Helios tails q=0,1,2,62,63
+            n64_q, ops64 = parse_qasm_ops(zf.read("u1_otoc_circuits/N64_t14_seed11685/body.qasm").decode("utf-8"))
+            sym64, uf64 = recover_u1_blocks_from_ops(n64_q, ops64)
+            for q in (0, 1, 2, 62, 63):
+                l1 = zf.read(f"u1_otoc_circuits/N64_t14_seed11685/layer1_q{q:02d}.qasm").decode("utf-8")
+                init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1)]
+                res = run_otoc_sector_sym(sym64, uf64, init_qs, n64_meta["qm"], z_psi=1)
+                records.append(
+                    {
+                        "section": "zenodo_n64",
+                        "N": 64,
+                        "t": 14,
+                        "q": q,
+                        "nu": q / 64.0,
+                        "val": res["val"],
+                        "peak_states": res["peak_states"],
+                        "seconds": res["seconds"],
+                    }
+                )
+
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+    print(f"Wrote {len(records)} feasibility benchmark records to {out_p} in {time.perf_counter() - t_start:.2f}s")
+
+
+def cmd_selftest(args: argparse.Namespace) -> None:
+    """Run 8 deterministic verification checks covering theory, QASM, light cones, and PyQrack."""
+    _need_qrack()
+    t0 = time.perf_counter()
+    print("[selftest] Starting 8-point trapped-ion U(1) OTOC verification...")
+
+    # 1. Exact rational theory invariants & particle-hole symmetry
+    for q in range(64):
+        th_p = exact_u1_otoc_theory(64, q, z_psi=1)
+        if q > 0:
+            th_ph = exact_u1_otoc_theory(64, 64 - q, z_psi=-1)
+            assert th_p["exact"]["c2"] == th_ph["exact"]["c2"], "C2 particle-hole failed"
+            assert th_p["exact"]["c4"] == th_ph["exact"]["c4"], "C4 particle-hole failed"
+            assert th_p["exact"]["c4_diag"] == th_ph["exact"]["c4_diag"], "Diag particle-hole failed"
+    t50 = exact_u1_otoc_theory(64, 50, z_psi=1)
+    assert t50["c4_diag"] < -0.5 and t50["c4_off"] > 0.45 and -0.10 < t50["c4"] < -0.04, f"N=64,q=50 mismatch: {t50}"
+    print("  [1/8] Exact Fraction closed forms (N=64 Theorem A.2.1/A.2.3/Prop B.2.1): PASS")
+
+    # 2. U(1) 2Q gate -> native {u3, rzz} unitary equivalence
+    rng = np.random.default_rng(123)
+    Hx = rx_mat(math.pi / 2.0)
+    Hy = ry_mat(-math.pi / 2.0)
+    for _ in range(12):
+        g = random_u1_gate(rng)
+        a, b, c, V = _su2_from_u1(g["G"])
+        ops = u1_to_native_trapped_ion(a, b, c, V, (0, 1))
+        U = np.eye(4, dtype=np.complex128)
+        for kind, qs, pl in ops:
+            if kind == "u3":
+                M = u3_mat(*pl)
+                U = (np.kron(M, I2) if qs[0] == 0 else np.kron(I2, M)) @ U
+            else:
+                U = rzz_mat(pl) @ U
+        ph = np.vdot(U.ravel(), g["G"].ravel())
+        ph /= abs(ph)
+        assert np.linalg.norm(U * ph - g["G"]) < 1e-11
+    print("  [2/8] U(1) -> native {u3, rzz} 3-RZZ synthesis (<1e-11): PASS")
+
+    # 3. Full vs causal light-cone reduced OTOC circuits (k=1 and k=2)
+    g8 = build_matching_graph(8, degree=5, topology="rrg", graph_seed=265284248)
+    fwd8 = sample_forward_cycle_ops(8, 3, g8, gate_seed=11685)
+    for k_ord in (1, 2):
+        full_ops = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=False)
+        red_ops = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=True)
+        for q in (0, 2, 5):
+            iq = charge_qubits_for_q(g8, q, z_psi=1)
+            r_full = run_otoc_qrack(8, full_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
+            r_red = run_otoc_qrack(8, red_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
+            assert abs(r_full["val"] - r_red["val"]) < 1e-5, f"Light cone mismatch k={k_ord}, q={q}"
+    print("  [3/8] Causal light-cone equivalence (full == pruned <1e-5): PASS")
+
+    # 4. Cross-backend exactness: PyQrack (QrackSimulator) == vectorized U(1) sector solver
+    for k_ord in (1, 2):
+        echo_red = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=True)
+        echo_ti = compile_ops_to_trapped_ion(echo_red, 8)
+        for q in (0, 1, 3, 6):
+            iq = charge_qubits_for_q(g8, q, z_psi=1)
+            rq = run_otoc_qrack(8, echo_ti, iq, g8["qm"], engine="qrack", gpu=args.gpu)
+            rs = run_otoc_sector_native(echo_red, iq, g8["qm"], n_qubits=8)
+            assert abs(rq["val"] - rs["val"]) < 1e-5, f"qrack vs sector mismatch: {rq} vs {rs}"
+    print("  [4/8] PyQrack QrackSimulator == U(1) sector solver (<1e-5): PASS")
+
+    # 5. Deep Haar convergence to Theorem A.2.1 & A.2.3 (20-seed ensemble)
+    for k_ord, key in ((1, "c2"), (2, "c4")):
+        q_list = (2, 4, 6)
+        sums = {q: 0.0 for q in q_list}
+        n_seeds = 20
+        for sd in range(100, 100 + n_seeds):
+            fwd_deep = sample_forward_cycle_ops(8, 28, g8, gate_seed=sd)
+            e_deep = build_echo_ops(fwd_deep, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=True)
+            for q in q_list:
+                sums[q] += run_otoc_sector_native(e_deep, charge_qubits_for_q(g8, q), g8["qm"], n_qubits=8)["val"]
+        vals = [sums[q] / n_seeds for q in q_list]
+        ths = [exact_u1_otoc_theory(8, q)[key] for q in q_list]
+        assert max(abs(v - t) for v, t in zip(vals, ths)) < 0.05, f"Haar convergence miss k={k_ord}: {vals} vs {ths}"
+    print("  [5/8] Deep U(1) circuit ensemble convergence to Theorems A.2.1/A.2.3: PASS")
+
+    # 6. Z_4 random phase-mask decomposition vs exact Eq. (160) & opposite-sign cancellation (q > N/2)
+    fwd6 = sample_forward_cycle_ops(6, 12, build_matching_graph(6, degree=5, topology="rrg"), gate_seed=42)
+    g6 = build_matching_graph(6, degree=5, topology="rrg")
+    iq6 = charge_qubits_for_q(g6, 5, z_psi=1)
+    d_exact = _exact_diag_c4_small(6, fwd6, iq6, qb=g6["qb"], qm=g6["qm"], z_psi=1)
+    e_tot = run_otoc_sector_native(build_echo_ops(fwd6, g6["qb"], g6["qm"], k_order=2), iq6, g6["qm"], n_qubits=6)["val"]
+    rng_z4 = np.random.default_rng(17)
+    z4_s = [
+        run_otoc_qrack(
+            6,
+            build_echo_ops(fwd6, g6["qb"], g6["qm"], k_order=2, phase_mask_s=rng_z4.integers(0, 4, 6).tolist()),
+            iq6,
+            g6["qm"],
+            engine="qrack",
+            gpu=args.gpu,
+        )["val"]
+        for _ in range(64)
+    ]
+    assert abs(float(np.mean(z4_s)) - d_exact) < 0.08, f"Z4 diag mean {np.mean(z4_s)} vs {d_exact}"
+    assert d_exact < 0.0 and (e_tot - d_exact) > 0.0, "Expected opposite-sign cancellation at q=5/6"
+    print("  [6/8] Z_4 phase-mask diagonal extraction & coherent cancellation: PASS")
+
+    # 7. Charge conservation postselection & Helios noise rejection check
+    sim_clean = _make_qrack_sim(8, gpu=False)
+    for w in charge_qubits_for_q(g8, 3, z_psi=1):
+        sim_clean.x(w)
+    for kind, qs, pl in compile_ops_to_trapped_ion(build_echo_ops(fwd8, g8["qb"], g8["qm"], k_order=2), 8):
+        _apply_op_qrack(sim_clean, kind, qs, pl)
+    clean_ps = _postselect_charge_shots(sim_clean, 40, q=3, qm=g8["qm"], z_psi=1, p_leak_1=0.0, rng=np.random.default_rng(1))
+    assert clean_ps["survival_rate"] == 1.0, f"Noiseless circuit leaked charge: {clean_ps}"
+    noisy_ps = _postselect_charge_shots(sim_clean, 200, q=3, qm=g8["qm"], z_psi=1, p_leak_1=0.15, rng=np.random.default_rng(1))
+    assert noisy_ps["survival_rate"] < 0.98, "Noisy leakage did not trigger charge postselection"
+    print("  [7/8] U(1) charge postselection (100% noiseless vs certified noisy rejection): PASS")
+
+    # 8. OpenQASM 2 export + recovered sector round-trip vs PyQrack
+    ti8 = compile_ops_to_trapped_ion(build_echo_ops(fwd8, g8["qb"], g8["qm"], k_order=2), 8)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_qasm = Path(td)
+        export_split_qasm(ti8, g8, tmp_qasm, k_order=2, t_cycles=3, qs=[0, 2, 5])
+        nq_p, ops_p = parse_qasm_ops((tmp_qasm / "body.qasm").read_text(encoding="utf-8"))
+        sym_p, uf_p = recover_u1_blocks_from_ops(nq_p, ops_p)
+        l1_q5 = (tmp_qasm / "layer1_q05.qasm").read_text(encoding="utf-8")
+    iq5 = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_q5)]
+    r_qasm_sec = run_otoc_sector_sym(sym_p, uf_p, iq5, g8["qm"], z_psi=1)
+    r_qasm_qr = run_otoc_qrack(nq_p, ops_p, iq5, g8["qm"], engine="qrack", gpu=args.gpu)
+    assert abs(r_qasm_sec["val"] - r_qasm_qr["val"]) < 1e-5
+    print("  [8/8] Split OpenQASM 2 export + U(1) gauge recovery vs PyQrack: PASS")
+
+    print(f"ALL SELFTESTS PASSED in {time.perf_counter() - t0:.2f}s")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Trapped-ion U(1) charge-conserving OTOC suite on PyQrack.")
+    p.add_argument("--gpu", action="store_true", help="Enable PyQrack OpenCL GPU backend")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pt = sub.add_parser("theory", help="Exact rational Haar-averaged OTOC curves")
+    pt.add_argument("--qubits", type=int, default=64)
+    pt.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
+    pt.add_argument("--step", type=int, default=1)
+    pt.add_argument("--out", type=str, default=None)
+
+    pr = sub.add_parser("run", help="Run U(1) OTOC scan on PyQrack / QBDD / SDRP / Bridge / Sector")
+    pr.add_argument("--qubits", type=int, default=10)
+    pr.add_argument("--depth", type=int, default=8)
+    pr.add_argument("--k", type=int, default=2, choices=[1, 2])
+    pr.add_argument("--degree", type=int, default=5)
+    pr.add_argument("--topology", type=str, default="rrg", choices=["rrg", "ring1d"])
+    pr.add_argument("--graph-seed", type=int, default=265284248)
+    pr.add_argument("--gate-seed", type=int, default=11685)
+    pr.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
+    pr.add_argument("--charges", type=int, nargs="*", default=None)
+    pr.add_argument("--engine", type=str, default="qrack", choices=["qrack", "qbdd", "sdrp", "bridge", "sector"])
+    pr.add_argument("--sdrp", type=float, default=0.1)
+    pr.add_argument("--bonds", type=int, default=4)
+    pr.add_argument("--no-light-cone", action="store_true")
+    pr.add_argument("--transpile", action="store_true")
+    pr.add_argument("--export-qasm", type=str, default=None)
+
+    pd = sub.add_parser("decomp", help="Z_4 random phase-mask diagonal vs coherent OTOC check")
+    pd.add_argument("--qubits", type=int, default=10)
+    pd.add_argument("--depth", type=int, default=8)
+    pd.add_argument("--q", type=int, default=8)
+    pd.add_argument("--degree", type=int, default=5)
+    pd.add_argument("--topology", type=str, default="rrg")
+    pd.add_argument("--graph-seed", type=int, default=265284248)
+    pd.add_argument("--gate-seed", type=int, default=11685)
+    pd.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
+    pd.add_argument("--masks", type=int, default=16)
+    pd.add_argument("--mask-seed", type=int, default=777)
+
+    pm = sub.add_parser("mitigate", help="Helios leakage simulation, charge postselection & tail shift")
+    pm.add_argument("--qubits", type=int, default=10)
+    pm.add_argument("--depth", type=int, default=8)
+    pm.add_argument("--degree", type=int, default=5)
+    pm.add_argument("--topology", type=str, default="rrg")
+    pm.add_argument("--graph-seed", type=int, default=265284248)
+    pm.add_argument("--gate-seed", type=int, default=11685)
+    pm.add_argument("--shots", type=int, default=600)
+    pm.add_argument("--leakage", type=float, default=0.06)
+    pm.add_argument("--seed", type=int, default=42)
+
+    pz = sub.add_parser("zenodo", help="Validate against BlueQubit Zenodo 24906483 circuits")
+    pz.add_argument("--zip", type=str, default="/tmp/bq_u1_otoc_circuits.zip")
+    pz.add_argument("--dir", type=str, default=None)
+    pz.add_argument("--download", action="store_true")
+    pz.add_argument("--n34-charges", type=int, nargs="*", default=None)
+    pz.add_argument("--n64-charges", type=int, nargs="*", default=None)
+    pz.add_argument("--out", type=str, default=None)
+
+    pf = sub.add_parser("feasibility", help="Run multi-engine PyQrack feasibility benchmark -> JSONL")
+    pf.add_argument("--zip", type=str, default="/tmp/bq_u1_otoc_circuits.zip")
+    pf.add_argument("--out", type=str, default=str(HERE / "data" / "u1_otoc_benchmark.jsonl"))
+
+    sub.add_parser("selftest", help="Run deterministic 8-check self-test suite")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "theory":
+        cmd_theory(args)
+    elif args.cmd == "run":
+        cmd_run(args)
+    elif args.cmd == "decomp":
+        cmd_decomp(args)
+    elif args.cmd == "mitigate":
+        cmd_mitigate(args)
+    elif args.cmd == "zenodo":
+        cmd_zenodo(args)
+    elif args.cmd == "feasibility":
+        cmd_feasibility(args)
+    elif args.cmd == "selftest":
+        cmd_selftest(args)
+
+
+if __name__ == "__main__":
+    main()
