@@ -110,6 +110,7 @@ Exact-reference PyQrack studies of IBM Nighthawk experiments. The `*-nighthawk` 
 | [`released/sycamore56/`](./devices/released/sycamore56/) | Pointer to [`twobombs/thereminq-classiq`](https://github.com/twobombs/thereminq-classiq) |
 | [`released/willow/`](./devices/released/willow/) | Early patched simulation of larger circuits: patch-quadrant timing CSV, runner script and 28-qubit FP32 `nn_qab` results |
 | [`virtual/stargate/`](./devices/virtual/stargate/) | Virtual ER=EPR Holographic Stargate Device (ER-GATE) views and posters |
+| [`virtual/timemachine/`](./devices/virtual/timemachine/) | Virtual Holographic Timefold & Blueshift Time Machine (`CHRONO-FOLD`): Susskind's forgotten-measurement lunch apparatus, Rindler-blueshifted shockwave regenesis, `P-CTC` hindsight metrology, stringy Regge dispersion, 288q BB QEC, $\text{AdS}_5 \times S^5$ LLM Pauli chronology protection, Lean 4 proofs and Colab GPU runner |
 
 ---
 
