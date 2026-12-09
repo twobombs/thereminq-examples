@@ -119,15 +119,20 @@ python3 algorithms/qecho/u1_otoc_qrack.py selftest
 # 2. Validate against BlueQubit's Zenodo OpenQASM 2 dataset (10.5281/zenodo.24906483)
 python3 algorithms/qecho/u1_otoc_qrack.py zenodo --zip /tmp/bq_u1_otoc_circuits.zip --download
 
-# 3. Run multi-engine PyQrack feasibility campaign + render 4-panel summary PNG
+# 3. Run multi-engine PyQrack feasibility campaign + render all 7 PNG figures & summary CSV
 python3 algorithms/qecho/u1_otoc_qrack.py feasibility --out algorithms/qecho/data/u1_otoc_benchmark.jsonl
-python3 algorithms/qecho/u1_otoc_graph.py --in algorithms/qecho/data/u1_otoc_benchmark.jsonl --out algorithms/qecho/u1_otoc_trapped_ion_summary.png
+python3 algorithms/qecho/u1_otoc_graph.py --in algorithms/qecho/data/u1_otoc_benchmark.jsonl --out algorithms/qecho/u1_otoc_trapped_ion_summary.png --save algorithms/qecho/plots --figs all --csv algorithms/qecho/data/u1_otoc_summary.csv
 
 # 4. Run individual scans / Z_4 phase-mask / Helios mitigation demos (add --gpu on OpenCL hosts)
-python3 algorithms/qecho/u1_otoc_qrack.py theory --qubits 64 --step 8
-python3 algorithms/qecho/u1_otoc_qrack.py run --qubits 12 --depth 8 --engine qrack --charges 0 2 6 9 11
-python3 algorithms/qecho/u1_otoc_qrack.py decomp --qubits 10 --depth 8 --q 8 --masks 16
-python3 algorithms/qecho/u1_otoc_qrack.py mitigate --qubits 10 --depth 8 --shots 600
+#    All four subcommands accept `--out <file>.jsonl` or raw stdout can be captured as `.log` and passed to `u1_otoc_graph.py --in`.
+python3 algorithms/qecho/u1_otoc_qrack.py theory --qubits 64 --step 8 --out algorithms/qecho/data/theory_n64.jsonl
+python3 algorithms/qecho/u1_otoc_qrack.py run --qubits 12 --depth 8 --engine qrack --charges 0 2 6 9 11 --out algorithms/qecho/data/run_n12.jsonl
+python3 algorithms/qecho/u1_otoc_qrack.py decomp --qubits 10 --depth 8 --q 8 --masks 16 --out algorithms/qecho/data/decomp_n10.jsonl
+python3 algorithms/qecho/u1_otoc_qrack.py mitigate --qubits 10 --depth 8 --shots 600 --out algorithms/qecho/data/mitigate_n10.jsonl
+
+# 5. Run standalone graph self-test and automated unittest suite (JSONL, stdout logs, & PNG integrity)
+python3 algorithms/qecho/u1_otoc_graph.py --selftest
+python3 -m unittest discover -s algorithms/qecho -p "test_*.py" -v
 ```
 
 *   **Cloud Compute ([`u1_otoc_colab.ipynb`](./u1_otoc_colab.ipynb))**: Targets Google Colab T4/L4/A100 OpenCL GPUs for $N = 20..34$ full-Hilbert-space `PyQrack` runs and High-RAM instances for extended $N = 64, t = 14$ calibration tails.
@@ -136,6 +141,19 @@ python3 algorithms/qecho/u1_otoc_qrack.py mitigate --qubits 10 --depth 8 --shots
     *   Evaluates the exact 64-qubit Helios calibration circuit (`N64_t14_seed11685/body.qasm`, 3,421 `u3` + 1,683 `rzz` gates) on a 2-core CPU: `q=0 -> 0.986600` (`1,654` states, `0.06s`), `q=1 -> 0.977436` (`37,530` states, `0.25s`), `q=2 -> 0.959310` (`597,034` states, `4.89s`), `q=62 -> 0.233979` (`580,494` states, `4.49s`), `q=63 -> -0.148514` (`30,914` states, `0.25s`) — confirming hole-sector dynamics at $t=14$ have not yet reached the Theorem A.2.3 plateau (`+0.6709`, `+0.7724`), necessitating exact tail calibration.
 
 ![Trapped-Ion U(1) OTOC Summary on PyQrack](./u1_otoc_trapped_ion_summary.png)
+
+#### Generated Output Figures & Data (`plots/` & `data/`)
+
+| Artifact | Description |
+| :--- | :--- |
+| [`u1_otoc_trapped_ion_summary.png`](./u1_otoc_trapped_ion_summary.png) | 4-panel executive summary: $N=64$ cancellation band, $N=10$ depth plateau convergence, multi-engine accuracy vs. `QrackSimulator`, and $\mathbb{Z}_4$/Helios tail mitigation |
+| [`plots/01_u1_theory_sector_decomposition.png`](./plots/01_u1_theory_sector_decomposition.png) | Exact Theorem A.2.1/A.2.3/Prop B.2.1 curves, $N\to\infty$ Eq. (168) limit, and sector weights $(w_q, w_{q+2}, w_{q-2})$ vs. Hilbert dimension $\binom{N}{q}$ |
+| [`plots/02_zenodo_n34_n64_validation.png`](./plots/02_zenodo_n34_n64_validation.png) | BlueQubit Zenodo `N=34` multi-depth sweep (`values.csv`), `u1_otoc_qrack` OpenQASM 2 gauge-recovery error (`<= 1.6e-9` vs. FP64), and `N=64, t=14` active states |
+| [`plots/03_pyqrack_3d_otoc_landscape.png`](./plots/03_pyqrack_3d_otoc_landscape.png) | Full-statevector PyQrack 3D $\mathcal{C}^{(4)}(q,t)$ scrambling surface and 2D contour sign-inversion valley ($N=10, d=5$ RRG) |
+| [`plots/04_pyqrack_engine_feasibility_scaling.png`](./plots/04_pyqrack_engine_feasibility_scaling.png) | Backend error across `sector`, `QBDD`, `SDRP`, and `QrackBridge`, `QBDD` half-filling phase dome, and measured width runtime + FP32 VRAM ceiling |
+| [`plots/05_z4_coherence_and_helios_mitigation.png`](./plots/05_z4_coherence_and_helios_mitigation.png) | $\mathbb{Z}_4$ random phase-mask Monte Carlo separation (with $1/\sqrt{M}$ inset) and Helios postselection + leave-one-out tail shift recovery |
+| [`plots/06_trapped_ion_rrg_and_lightcone.png`](./plots/06_trapped_ion_rrg_and_lightcone.png) | Edge-colored $d=5$ trapped-ion RRG expander diagram and Appendix D.1 causal light-cone $R_{ZZ}$ gate pruning across $N=10..64$ |
+| [`data/u1_otoc_summary.csv`](./data/u1_otoc_summary.csv) | Tabular metrics CSV exported by [`u1_otoc_graph.py`](./u1_otoc_graph.py) across all benchmark sections |
 
 ## Core Quantum Mechanical Concepts & ArXiv References
 

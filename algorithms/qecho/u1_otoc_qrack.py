@@ -1404,6 +1404,17 @@ def cmd_theory(args: argparse.Namespace) -> None:
         print(f"Wrote {len(rows)} theory records to {out_p}")
 
 
+def _write_jsonl(records: Sequence[Dict[str, Any]], out_path: Optional[str]) -> None:
+    if not out_path:
+        return
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8") as fh:
+        for r in records:
+            fh.write(json.dumps(r) + "\n")
+    print(f"Wrote {len(records)} records to {p}")
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
     fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
@@ -1432,6 +1443,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         f"qm={graph['qm']}, qb={graph['qb']}, diam={graph['diameter']}, engine={args.engine}, ops={len(use_ops)}"
     )
     print(f"{'q':>3s} {'val':>11s} {'theory':>11s} {'diff':>10s} {'sec':>8s}")
+    rows: List[Dict[str, Any]] = []
     for q in q_list:
         if (q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1):
             continue
@@ -1454,6 +1466,28 @@ def cmd_run(args: argparse.Namespace) -> None:
             )
         th_v = th["c2"] if args.k == 1 else th["c4"]
         print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
+        extra = {k: v for k, v in res.items() if k not in ("engine", "val", "seconds")}
+        rows.append(
+            {
+                "cmd": "run",
+                "section": "run_scan",
+                "N": args.qubits,
+                "t": args.depth,
+                "k": args.k,
+                "topology": args.topology,
+                "degree": graph["degree"],
+                "engine": args.engine,
+                "q": q,
+                "nu": q / args.qubits,
+                "z_psi": args.z_psi,
+                "val": res["val"],
+                "theory": th_v,
+                "diff": res["val"] - th_v,
+                "seconds": res["seconds"],
+                **extra,
+            }
+        )
+    _write_jsonl(rows, args.out)
 
 
 def cmd_decomp(args: argparse.Namespace) -> None:
@@ -1487,6 +1521,33 @@ def cmd_decomp(args: argparse.Namespace) -> None:
         f"C4_diag(exact Eq.160)={diag_exact:.6f} (th={th['c4_diag']:.6f}), "
         f"C4_off={off_exact:.6f} (th={th['c4_off']:.6f})"
     )
+    if args.out:
+        conv_m = []
+        m_pts = sorted({m for m in (2, 4, 8, 16, 32, 64, args.masks) if m <= len(est_vals)})
+        arr = np.asarray(est_vals, dtype=float)
+        for m in m_pts:
+            sub = arr[:m]
+            mu = float(np.mean(sub))
+            se = float(np.std(sub, ddof=1) / math.sqrt(m)) if m > 1 else 0.0
+            conv_m.append({"m": m, "mean": mu, "se": se, "abs_err": abs(mu - diag_exact)})
+        rec = {
+            "cmd": "decomp",
+            "section": "decomp_single",
+            "N": args.qubits,
+            "t": args.depth,
+            "q": q,
+            "masks": args.masks,
+            "c4": c4_tot,
+            "c4_th": th["c4"],
+            "c4_diag_mc": diag_mc,
+            "c4_diag_se": diag_se,
+            "c4_diag_exact": diag_exact,
+            "c4_diag_th": th["c4_diag"],
+            "c4_off_exact": off_exact,
+            "c4_off_th": th["c4_off"],
+            "convergence": conv_m,
+        }
+        _write_jsonl([rec], args.out)
 
 
 def _postselect_charge_shots(
@@ -1498,8 +1559,8 @@ def _postselect_charge_shots(
     p_leak_1: float,
     rng: np.random.Generator,
 ) -> Dict[str, Any]:
-    """Sample shots non-destructively from PyQrack statevector, apply asymmetric
-    Helios depolarizing + leakage-to-|1> channel, and post-select |y| in {q-2, q, q+2}."""
+    """Sample shots non-destructively from PyQrack statevector, apply trapped-ion
+    charge-changing + dark-state |1> leakage channel, and post-select |y| in {q-2, q, q+2}."""
     allowed = {q - 2, q, q + 2}
     nq = sim.num_qubits()
     sampled_masks = sim.measure_shots(list(range(nq)), int(shots))
@@ -1511,10 +1572,13 @@ def _postselect_charge_shots(
         for w in range(nq):
             b = (mask >> w) & 1
             if rng.random() < p_leak_1:
-                # In Quantinuum Helios, spontaneous emission/leakage events often read out as |1>
+                # Out-of-manifold leakage reads dark as |1> in Helios fluorescence detection
                 b = 1 if (rng.random() < 0.72) else 0
             if b:
                 noisy_mask |= 1 << w
+        # Weight-preserving pair swap / dark readout on qm (models in-band depolarizing + dark state)
+        if p_leak_1 > 0.0 and rng.random() < min(0.5, 1.4 * p_leak_1):
+            noisy_mask |= 1 << qm
         mz = 1.0 if ((noisy_mask >> qm) & 1) == 0 else -1.0
         raw_z.append(float(z_psi) * mz)
         if noisy_mask.bit_count() in allowed:
@@ -1540,7 +1604,7 @@ def cmd_mitigate(args: argparse.Namespace) -> None:
     tail_qs = [0, 1, args.qubits - 2, args.qubits - 1]
     all_qs = list(range(args.qubits))
 
-    exact_vals, ps_vals, ps_ses, survs = {}, {}, {}, {}
+    exact_vals, raw_unps, ps_vals, ps_ses, survs = {}, {}, {}, {}, {}
     for q in all_qs:
         init_qs = charge_qubits_for_q(graph, q, z_psi=1)
         sim = _make_qrack_sim(args.qubits, gpu=args.gpu)
@@ -1550,6 +1614,7 @@ def cmd_mitigate(args: argparse.Namespace) -> None:
             _apply_op_qrack(sim, kind, qs_op, payload)
         exact_vals[q] = 1.0 - 2.0 * float(sim.prob(qm))
         shots_res = _postselect_charge_shots(sim, args.shots, q=q, qm=qm, z_psi=1, p_leak_1=args.leakage, rng=rng)
+        raw_unps[q] = shots_res["raw_mean"]
         ps_vals[q] = shots_res["ps_mean"]
         ps_ses[q] = shots_res["ps_se"]
         survs[q] = shots_res["survival_rate"]
@@ -1561,9 +1626,27 @@ def cmd_mitigate(args: argparse.Namespace) -> None:
     print(f"Helios mitigation simulation (N={args.qubits}, t={args.depth}, p_leak={args.leakage}, shots={args.shots}, tail={tail_qs}):")
     print(f"Calibrated additive shift b = {b_shift:+.4f}")
     print(f"{'q':>3s} {'exact':>9s} {'ps_raw':>9s} {'mitigated':>9s} {'surv%':>7s}")
+    rows: List[Dict[str, Any]] = []
     for q in all_qs:
         mit = max(-1.0, min(1.0, ps_vals[q] + b_shift))
         print(f"{q:3d} {exact_vals[q]:9.5f} {ps_vals[q]:9.5f} {mit:9.5f} {100*survs[q]:7.1f}")
+        rows.append(
+            {
+                "cmd": "mitigate",
+                "section": "mitigate_scan",
+                "N": args.qubits,
+                "t": args.depth,
+                "q": q,
+                "c4_exact": exact_vals[q],
+                "raw_unps": raw_unps[q],
+                "ps_raw": ps_vals[q],
+                "ps_se": ps_ses[q],
+                "b_shift": b_shift,
+                "mitigated": mit,
+                "survival_rate": survs[q],
+            }
+        )
+    _write_jsonl(rows, args.out)
 
 
 def _open_zenodo_source(args: argparse.Namespace):
@@ -1843,6 +1926,7 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
                 "c4_off_exact": ex - d_ex,
                 "c4_diag_z4": float(np.mean(z4_vals)),
                 "c4_diag_z4_se": float(np.std(z4_vals, ddof=1) / math.sqrt(len(z4_vals))),
+                "raw_unps": sres["raw_mean"],
                 "ps_raw": sres["ps_mean"],
                 "ps_se": sres["ps_se"],
                 "survival_rate": sres["survival_rate"],
@@ -1881,6 +1965,7 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
                     records.append(
                         {
                             "section": "zenodo_n34",
+                            "order": "C4",
                             "t": t_val,
                             "q": q,
                             "val": res["val"],
@@ -1891,6 +1976,19 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
                             "peak_states": res["peak_states"],
                         }
                     )
+            for (ord_k, t_k, q_k), (rv_k, rb_k) in sorted(ref_csv.items()):
+                records.append(
+                    {
+                        "section": "zenodo_n34_csv",
+                        "N": 34,
+                        "order": ord_k,
+                        "t": t_k,
+                        "q": q_k,
+                        "nu": q_k / 34.0,
+                        "val": rv_k,
+                        "ref_backend": rb_k,
+                    }
+                )
             # N64 Helios tails q=0,1,2,62,63
             n64_q, ops64 = parse_qasm_ops(zf.read("u1_otoc_circuits/N64_t14_seed11685/body.qasm").decode("utf-8"))
             sym64, uf64 = recover_u1_blocks_from_ops(n64_q, ops64)
@@ -1910,6 +2008,150 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
                         "seconds": res["seconds"],
                     }
                 )
+
+    # Also capture raw_unps inside decomp_mitigate rows by regenerating mit raw_unps? Already covered if we set mit_raw above,
+    # and add sections 6-10 for full multi-figure graph suite:
+
+    # 6. Full 2D charge x depth scrambling landscape at N=10 (d=5 RRG, gate_seed=11685)
+    for t_c in (1, 2, 3, 4, 6, 8, 12, 16, 24):
+        fwd_l = sample_forward_cycle_ops(10, t_c, g10, gate_seed=11685)
+        ops_l = compile_ops_to_trapped_ion(
+            build_echo_ops(fwd_l, qb=g10["qb"], qm=g10["qm"], k_order=2, light_cone=True),
+            10,
+        )
+        for q in range(10):
+            iq = charge_qubits_for_q(g10, q, z_psi=1)
+            r_l = run_otoc_qrack(10, ops_l, iq, g10["qm"], engine="qrack", gpu=args.gpu)
+            th_l = exact_u1_otoc_theory(10, q, z_psi=1)
+            records.append(
+                {
+                    "section": "landscape_2d",
+                    "N": 10,
+                    "t": t_c,
+                    "q": q,
+                    "nu": q / 10.0,
+                    "c4": r_l["val"],
+                    "c4_inf": th_l["c4"],
+                }
+            )
+
+    # 7. Width scaling across qrack (2^N SV), qbdd, and U(1) sparse sector at t=5
+    for n_w in (6, 8, 10, 12, 14):
+        g_w = build_matching_graph(n_w, degree=5, topology="rrg", graph_seed=265284248)
+        fwd_w = sample_forward_cycle_ops(n_w, 5, g_w, gate_seed=11685)
+        ops_w_raw = build_echo_ops(fwd_w, qb=g_w["qb"], qm=g_w["qm"], k_order=2, light_cone=True)
+        ops_w_ti = compile_ops_to_trapped_ion(ops_w_raw, n_w)
+        targets = [("dilute", 1), ("three_quarter", max(2, (3 * n_w) // 4))]
+        for ftag, qw in targets:
+            iq_w = charge_qubits_for_q(g_w, qw, z_psi=1)
+            rq = run_otoc_qrack(n_w, ops_w_ti, iq_w, g_w["qm"], engine="qrack", gpu=args.gpu)
+            records.append(
+                {
+                    "section": "width_scaling",
+                    "N": n_w,
+                    "t": 5,
+                    "q": qw,
+                    "filling_tag": ftag,
+                    "engine": "qrack",
+                    "val": rq["val"],
+                    "seconds": rq["seconds"],
+                    "bytes_est": 8 * (1 << n_w),
+                }
+            )
+            rs_w = run_otoc_sector_native(ops_w_raw, iq_w, g_w["qm"], n_qubits=n_w)
+            records.append(
+                {
+                    "section": "width_scaling",
+                    "N": n_w,
+                    "t": 5,
+                    "q": qw,
+                    "filling_tag": ftag,
+                    "engine": "sector",
+                    "val": rs_w["val"],
+                    "seconds": rs_w["seconds"],
+                    "peak_states": rs_w["peak_states"],
+                    "bytes_est": 24 * rs_w["peak_states"],
+                }
+            )
+            if n_w <= 12 or ftag == "dilute":
+                rbdd_w = run_otoc_qrack(n_w, ops_w_ti, iq_w, g_w["qm"], engine="qbdd", gpu=False)
+                records.append(
+                    {
+                        "section": "width_scaling",
+                        "N": n_w,
+                        "t": 5,
+                        "q": qw,
+                        "filling_tag": ftag,
+                        "engine": "qbdd",
+                        "val": rbdd_w["val"],
+                        "seconds": rbdd_w["seconds"],
+                    }
+                )
+
+    # 8. Representative N=12 d=5 RRG topology & causal light-cone gate reduction across N and t
+    g12 = build_matching_graph(12, degree=5, topology="rrg", graph_seed=265284248)
+    dists12 = _bfs_distances(12, g12["edges"], g12["qm"])
+    records.append(
+        {
+            "section": "graph_topology",
+            "N": 12,
+            "degree": g12["degree"],
+            "qm": g12["qm"],
+            "qb": g12["qb"],
+            "diameter": g12["diameter"],
+            "matchings": g12["matchings"],
+            "dists_from_qm": dists12,
+            "furthest_order": g12["furthest_order"],
+        }
+    )
+    for n_lc in (10, 20, 34, 64):
+        g_lc = build_matching_graph(n_lc, degree=5, topology="rrg", graph_seed=265284248)
+        for t_lc in (2, 4, 6, 8, 10, 12, 14, 16):
+            fwd_lc = sample_forward_cycle_ops(n_lc, t_lc, g_lc, gate_seed=11685)
+            e_full = build_echo_ops(fwd_lc, qb=g_lc["qb"], qm=g_lc["qm"], k_order=2, light_cone=False)
+            e_lc = build_echo_ops(fwd_lc, qb=g_lc["qb"], qm=g_lc["qm"], k_order=2, light_cone=True)
+            u1_f = sum(1 for k, _, _ in e_full if k == "u1")
+            u1_l = sum(1 for k, _, _ in e_lc if k == "u1")
+            records.append(
+                {
+                    "section": "lightcone_pruning",
+                    "N": n_lc,
+                    "t": t_lc,
+                    "u1_2q_full": u1_f,
+                    "u1_2q_lc": u1_l,
+                    "rzz_full": 3 * u1_f,
+                    "rzz_lc": 3 * u1_l,
+                    "reduction_ratio": (u1_l / u1_f) if u1_f else 0.0,
+                }
+            )
+
+    # 9. Z_4 Phase-mask Monte Carlo convergence curve vs 1/sqrt(M) (N=10, t=8, q=8)
+    iq8_m = charge_qubits_for_q(g10, 8, z_psi=1)
+    d_ex8 = _exact_diag_c4_small(10, fwd_m, iq8_m, qb=g10["qb"], qm=g10["qm"], z_psi=1)
+    rng_zconv = np.random.default_rng(2026)
+    z4_64 = []
+    for _ in range(64):
+        ms = rng_zconv.integers(0, 4, size=10).tolist()
+        m_ops = build_echo_ops(fwd_m, qb=g10["qb"], qm=g10["qm"], k_order=2, light_cone=True, phase_mask_s=ms)
+        z4_64.append(run_otoc_qrack(10, m_ops, iq8_m, g10["qm"], engine="qrack", gpu=args.gpu)["val"])
+    arr64 = np.asarray(z4_64, dtype=float)
+    for m_cnt in (2, 4, 8, 16, 32, 64):
+        sub = arr64[:m_cnt]
+        mu = float(np.mean(sub))
+        se = float(np.std(sub, ddof=1) / math.sqrt(m_cnt))
+        records.append(
+            {
+                "section": "z4_convergence",
+                "N": 10,
+                "t": 8,
+                "q": 8,
+                "M": m_cnt,
+                "mean": mu,
+                "se": se,
+                "exact": d_ex8,
+                "abs_err": abs(mu - d_ex8),
+            }
+        )
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2074,6 +2316,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-light-cone", action="store_true")
     pr.add_argument("--transpile", action="store_true")
     pr.add_argument("--export-qasm", type=str, default=None)
+    pr.add_argument("--out", type=str, default=None)
 
     pd = sub.add_parser("decomp", help="Z_4 random phase-mask diagonal vs coherent OTOC check")
     pd.add_argument("--qubits", type=int, default=10)
@@ -2086,6 +2329,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pd.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
     pd.add_argument("--masks", type=int, default=16)
     pd.add_argument("--mask-seed", type=int, default=777)
+    pd.add_argument("--out", type=str, default=None)
 
     pm = sub.add_parser("mitigate", help="Helios leakage simulation, charge postselection & tail shift")
     pm.add_argument("--qubits", type=int, default=10)
@@ -2097,6 +2341,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pm.add_argument("--shots", type=int, default=600)
     pm.add_argument("--leakage", type=float, default=0.06)
     pm.add_argument("--seed", type=int, default=42)
+    pm.add_argument("--out", type=str, default=None)
 
     pz = sub.add_parser("zenodo", help="Validate against BlueQubit Zenodo 24906483 circuits")
     pz.add_argument("--zip", type=str, default="/tmp/bq_u1_otoc_circuits.zip")
