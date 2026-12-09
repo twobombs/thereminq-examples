@@ -36,7 +36,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`positron`](./algorithms/positron/) | Qubit/antiqubit phase estimation via unitary inversion |
 | [`qaoa`](./algorithms/qaoa/) | ADAPT-QAOA for Max-Cut |
 | [`qec`](./algorithms/qec/) | Repetition-code QEC with Mitiq error mitigation (wrapper) |
-| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators (TFIM & trapped-ion $U(1)$ charge-conserving `arXiv:2612.10163`) and Loschmidt echoes via `pyqrackising` and PyQrack |
+| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators and Loschmidt echoes: TFIM (`pyqrackising`) and trapped-ion $U(1)$ charge-conserving random-regular circuits [[12]](#ref-12) across PyQrack (`QrackSimulator`, `QBDD`, `SDRP`, `QrackBridge`, sparse `U(1)` sector solver), verified against the Zenodo `N=34` / `N=64` Helios OpenQASM 2 dataset |
 | [`qft`](./algorithms/qft/) | Semiclassical QFT: single-control-qubit Shor order finding and the QFT condensate |
 | [`qhrf`](./algorithms/qhrf/) | Exploratory reproductions of third-party QHRF coherence claims |
 | [`qllm-audit`](./algorithms/qllm-audit/) | Cryptographic backdoors in LLM weights: Shor-style RSA audit, statistical forensics, input firewall |
@@ -143,6 +143,9 @@ Exact-reference PyQrack studies of IBM Nighthawk experiments. The `*-nighthawk` 
 **ThereminQ Doped Clifford Sampling (XEB Tools)**
 <img width="4290" height="2307" alt="xeb3d_landscape" src="https://github.com/user-attachments/assets/3773cb89-b899-46bd-b4ea-9b523dda637e" />
 
+**Trapped-Ion $U(1)$ Charge-Conserving OTOCs on PyQrack (`algorithms/qecho/`)**
+![u1_otoc_trapped_ion_summary](./algorithms/qecho/u1_otoc_trapped_ion_summary.png)
+
 ### Legacy Output: ThereminQ-Bonsai
 
 ![230887892-1490ddb4-959c-45bb-98ac-28fe682f92a9](https://github.com/user-attachments/assets/a093653a-e7c1-4747-a85a-6cc24f271923)
@@ -175,6 +178,8 @@ Identifiers checked against their arXiv records on 2026-11-10. Module-level refe
 <a id="ref-10"></a>**[10]** B. Ware, A. Deshpande, D. Hangleiter, P. Niroula, B. Fefferman *et al.*, "A sharp phase transition in linear cross-entropy benchmarking," (2023), [arXiv:2305.04954](https://arxiv.org/abs/2305.04954).
 
 <a id="ref-11"></a>**[11]** T. Sedrakyan, Y. Zhang, H. Karapetyan, J. D. Baktay, H. Gharibyan *et al.*, "Quantum computational advantage in random-circuit sampling on IBM superconducting quantum computers," (2026), [arXiv:2609.28657](https://arxiv.org/abs/2609.28657).
+
+<a id="ref-12"></a>**[12]** H. Gharibyan, S. Hariprakash, N. E. Sherman, C.-J. Lin, H. Karapetyan, M. Z. Mullath, L. Broers, S. Yunoki, and H. Tepanyan, "Heuristic Quantum Advantage from the Butterfly Effect: OTOCs of Charge-Conserving Circuits on a Trapped-Ion Processor," (2026), [arXiv:2612.10163](https://arxiv.org/abs/2612.10163).
 
 ---
 

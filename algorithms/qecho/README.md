@@ -68,7 +68,9 @@ The scripts in this directory provide a comprehensive set of tools for simulatin
 
 ## Trapped-Ion $U(1)$ Charge-Conserving OTOCs (`arXiv:2612.10163v1`)
 
-The suite [`u1_otoc_qrack.py`](./u1_otoc_qrack.py), [`u1_otoc_graph.py`](./u1_otoc_graph.py), and [`u1_otoc_colab.ipynb`](./u1_otoc_colab.ipynb) extends `algorithms/qecho/` to simulate, verify, and benchmark **charge-conserving trapped-ion out-of-time-ordered correlators** from Gharibyan *et al.*, *"Heuristic Quantum Advantage from the Butterfly Effect: OTOCs of Charge-Conserving Circuits on a Trapped-Ion Processor"* ([arXiv:2612.10163v1](https://arxiv.org/html/2612.10163v1), companion OpenQASM 2 dataset [doi:10.5281/zenodo.24906483](https://doi.org/10.5281/zenodo.24906483)).
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/algorithms/qecho/u1_otoc_colab.ipynb)
+
+The suite [`u1_otoc_qrack.py`](./u1_otoc_qrack.py), [`u1_otoc_graph.py`](./u1_otoc_graph.py), [`test_u1_otoc_graphs.py`](./test_u1_otoc_graphs.py), and [`u1_otoc_colab.ipynb`](./u1_otoc_colab.ipynb) extends `algorithms/qecho/` to simulate, verify, and benchmark **charge-conserving trapped-ion out-of-time-ordered correlators** from Gharibyan *et al.*, *"Heuristic Quantum Advantage from the Butterfly Effect: OTOCs of Charge-Conserving Circuits on a Trapped-Ion Processor"* ([arXiv:2612.10163v1](https://arxiv.org/html/2612.10163v1), companion OpenQASM 2 dataset [doi:10.5281/zenodo.24906483](https://doi.org/10.5281/zenodo.24906483)).
 
 ### Protocol Summary
 
@@ -138,7 +140,24 @@ python3 -m unittest discover -s algorithms/qecho -p "test_*.py" -v
 *   **Cloud Compute ([`u1_otoc_colab.ipynb`](./u1_otoc_colab.ipynb))**: Targets Google Colab T4/L4/A100 OpenCL GPUs for $N = 20..34$ full-Hilbert-space `PyQrack` runs and High-RAM instances for extended $N = 64, t = 14$ calibration tails.
 *   **Zenodo `N34_seed11685` & `N64_t14_seed11685` Verification (`sector` vs. official dataset)**:
     *   Matches `values.csv` `smallk-dense-cpu-c128` (`complex128`) entries (`C4 t=10, q=33`: `0.60512167`, `abs_err = 1.59e-9`; `C4 t=12, q=33`: `-0.26120220`, `abs_err = 1.55e-9`) and `C2_t10` (`5.58e-10..1.61e-8`). (`cloud-gpu-sv` `C4` rows reflect ~`1.1e-4` single-precision attenuation).
-    *   Evaluates the exact 64-qubit Helios calibration circuit (`N64_t14_seed11685/body.qasm`, 3,421 `u3` + 1,683 `rzz` gates) on a 2-core CPU: `q=0 -> 0.986600` (`1,654` states, `0.06s`), `q=1 -> 0.977436` (`37,530` states, `0.25s`), `q=2 -> 0.959310` (`597,034` states, `4.89s`), `q=62 -> 0.233979` (`580,494` states, `4.49s`), `q=63 -> -0.148514` (`30,914` states, `0.25s`) — confirming hole-sector dynamics at $t=14$ have not yet reached the Theorem A.2.3 plateau (`+0.6709`, `+0.7724`), necessitating exact tail calibration.
+    *   Evaluates the exact 64-qubit Helios calibration circuit (`N64_t14_seed11685/body.qasm`, 3,421 `u3` + 1,683 `rzz` gates) on CPU: `q=0 -> 0.986600` (`1,654` states, `0.05s`), `q=1 -> 0.977436` (`37,530` states, `0.24s`), `q=2 -> 0.959310` (`597,034` states, `5.13s`), `q=62 -> 0.233979` (`580,494` states, `4.49s`), `q=63 -> -0.148514` (`30,914` states, `0.23s`) — confirming hole-sector dynamics at $t=14$ have not yet reached the Theorem A.2.3 plateau (`+0.6709`, `+0.7724`), necessitating exact tail calibration.
+*   **PyQrack Multi-Engine Accuracy & Topology Benchmark (`N = 10, t = 6`, $q = 0 \dots 9$, vs. exact FP32 `QrackSimulator` in [`data/u1_otoc_benchmark.jsonl`](./data/u1_otoc_benchmark.jsonl))**:
+
+    | Topology | Backend | Mean $\|\Delta\mathcal{C}^{(4)}\|$ | Max $\|\Delta\mathcal{C}^{(4)}\|$ | Mean / Max Time (s) | Physical / Algorithmic Finding |
+    | :--- | :--- | ---: | ---: | ---: | :--- |
+    | `d=5 RRG` | `sector` (`U(1)` sparse) | `1.32e-05` | `2.05e-05` | `0.0112` / `0.0177` | Exact FP64 charge-sector solver matching FP32 `QrackSimulator` to single-precision floor |
+    | `d=5 RRG` | `QBDD` | `1.72e-05` | `4.58e-05` | `0.9130` / `1.5680` | Exact to FP32 floor; displays a $\sim 10\times$ half-filling BDD phase dome (`1.568 s` at $q=5$ vs. `0.15 s` at $q=0$) |
+    | `d=5 RRG` | `SDRP` (`0.05` / `0.15`) | `1.86e-07` / `4.97e-07` | `4.17e-07` / `1.07e-06` | `0.0318` / `0.0367` | Monolithic `QrackSimulator` without patch cuts preserves full coherences |
+    | `d=5 RRG` | `QrackBridge` (`b=1 / 2 / 3`) | `0.509` / `0.201` / `0.197` | `1.231` / `0.542` / `0.516` | `0.0598`–`0.1478` / `0.1878` | Cutting $\Theta(N)$ expander edges ($\text{B-to-B} \to 0$) truncates coherent off-diagonal paths |
+    | `1D ring` | `QrackBridge` (`b=3`) | `0.0678` | `0.1837` | `0.0614` / `0.0924` | $2.9\times$ lower truncation error on a local 1D ring vs. a $d=5$ expander at identical bond rank |
+
+*   **Width Scaling (`t = 5, N = 6..14`) & Causal Light-Cone Pruning (`Appendix D.1`, $k = 2$)**:
+    *   Measured wall-clock scaling at $t=5$ grows from `6.5 ms` ($N=6, q=1$) to `353.2 ms` ($N=14, q=1$) and `305.6 ms` ($N=14, q=10$) on dense `QrackSimulator`; `QBDD` rises from `36.7 ms` ($N=6$) to `731.0 ms` ($N=14, q=1$) and `698.0 ms` ($N=12, q=9$); sparse `sector` runs in `4.0 ms` ($N=6$) to `9.2 ms` ($N=14, q=1$) and `13.0 ms` ($N=14, q=10$).
+    *   Backward/sandwich light-cone pruning (`build_echo_ops(..., light_cone=True)`) reduces compiled 3-$R_{ZZ}$ gate count at $N=64, t=14$ from `5,376` (`1,792` two-qubit $U(1)$ gates) to `3,168` (`1,056` two-qubit $U(1)$ gates, `58.9%` retained / `41.1%` pruned), and at $N=34, t=14$ from `2,856` to `1,920` (`67.2%` retained), agreeing to `< 1e-5` with unpruned `QrackSimulator` circuits.
+*   **$\mathbb{Z}_4$ Phase-Mask Coherence Separation & Helios Tail Mitigation (`N = 10, t = 8`)**:
+    *   Across $q = 0 \dots 9$ ($M = 24$ random $\mathbb{Z}_4$ masks), Monte Carlo dephasing isolates exact Eq. (160) $\mathcal{C}^{(4)}_{\text{diag}}$ with $\text{MAE} = 0.0157$; at $q = 8$, $|\hat{\mathcal{C}}_{\text{diag}} - \mathcal{C}_{\text{diag}}|$ converges from `0.0551` ($M=2$, $\text{SE}=0.0738$) to `1.82e-4` ($M=64$, $\text{SE}=0.0103$).
+    *   Under $6\%$ readout/charge leakage (`400` shots/sector), charge postselection ($|y| \in \{q-2, q, q+2\}$, `65.3%–79.3%` survival) reduces $\text{MAE}$ vs. exact `QrackSimulator` $\mathcal{C}^{(4)}$ from `0.1606` (unpostselected) to `0.0955`, and leave-one-out tail calibration ($b = +0.0840$ from $q \in \{0, 1, 8, 9\}$) lowers $\text{MAE}$ to **`0.0498`** (**$3.2\times$** error reduction).
+*   **Automated Verification Suite**: `u1_otoc_qrack.py selftest` passes `8/8` checks (`9.99 s`), `u1_otoc_graph.py --selftest` passes, and [`test_u1_otoc_graphs.py`](./test_u1_otoc_graphs.py) passes `4/4` `unittest` checks (`26.28 s`, validating JSONL outputs, captured CLI stdout `.log` parsing consistency to `< 1e-4`, `163`-row CSV schema, and resolution/entropy/non-white pixel checks across all 7 PNGs).
 
 ![Trapped-Ion U(1) OTOC Summary on PyQrack](./u1_otoc_trapped_ion_summary.png)
 
@@ -153,7 +172,14 @@ python3 -m unittest discover -s algorithms/qecho -p "test_*.py" -v
 | [`plots/04_pyqrack_engine_feasibility_scaling.png`](./plots/04_pyqrack_engine_feasibility_scaling.png) | Backend error across `sector`, `QBDD`, `SDRP`, and `QrackBridge`, `QBDD` half-filling phase dome, and measured width runtime + FP32 VRAM ceiling |
 | [`plots/05_z4_coherence_and_helios_mitigation.png`](./plots/05_z4_coherence_and_helios_mitigation.png) | $\mathbb{Z}_4$ random phase-mask Monte Carlo separation (with $1/\sqrt{M}$ inset) and Helios postselection + leave-one-out tail shift recovery |
 | [`plots/06_trapped_ion_rrg_and_lightcone.png`](./plots/06_trapped_ion_rrg_and_lightcone.png) | Edge-colored $d=5$ trapped-ion RRG expander diagram and Appendix D.1 causal light-cone $R_{ZZ}$ gate pruning across $N=10..64$ |
-| [`data/u1_otoc_summary.csv`](./data/u1_otoc_summary.csv) | Tabular metrics CSV exported by [`u1_otoc_graph.py`](./u1_otoc_graph.py) across all benchmark sections |
+| [`data/u1_otoc_summary.csv`](./data/u1_otoc_summary.csv) | Tabular metrics CSV (`163` rows) exported by [`u1_otoc_graph.py`](./u1_otoc_graph.py) across all benchmark sections |
+
+![01 — Exact U(1) Theory & Sector Decomposition](./plots/01_u1_theory_sector_decomposition.png)
+![02 — Zenodo N34/N64 OpenQASM 2 Validation](./plots/02_zenodo_n34_n64_validation.png)
+![03 — PyQrack 3D OTOC Scrambling Landscape](./plots/03_pyqrack_3d_otoc_landscape.png)
+![04 — PyQrack Backend Accuracy, QBDD Dome & Width Scaling](./plots/04_pyqrack_engine_feasibility_scaling.png)
+![05 — Z4 Coherence Separation & Helios Tail Mitigation](./plots/05_z4_coherence_and_helios_mitigation.png)
+![06 — d=5 RRG Connectivity & Causal Light-Cone RZZ Pruning](./plots/06_trapped_ion_rrg_and_lightcone.png)
 
 ## Core Quantum Mechanical Concepts & ArXiv References
 
