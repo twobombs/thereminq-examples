@@ -66,15 +66,27 @@ try:
     from pyqrack import Pauli, QrackBridge, QrackSimulator
     from pyqrack.qrack_system import Qrack
 
+    try:
+        from pyqrack import QrackAceBackend
+
+        HAVE_ACE = True
+    except Exception:  # noqa: BLE001
+        QrackAceBackend = None  # type: ignore[assignment]
+        HAVE_ACE = False
+
     HAVE_QRACK = True
     _QRACK_ERR: Optional[Exception] = None
 except Exception as exc:  # noqa: BLE001
+    QrackAceBackend = None  # type: ignore[assignment]
+    HAVE_ACE = False
     HAVE_QRACK = False
     _QRACK_ERR = exc
 
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_ZENODO_URL = "https://zenodo.org/records/24906483/files/bq_u1_otoc_circuits.zip?download=1"
+TOPOLOGIES = ("rrg", "ring1d", "grid2d", "nighthawk61", "nighthawk78", "nighthawk_dual")
+ENGINES = ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom", "sector")
 
 I2 = np.eye(2, dtype=np.complex128)
 PX = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
@@ -277,24 +289,118 @@ def _bfs_distances(n_qubits: int, edges: Sequence[Tuple[int, int]], source: int)
     return dist
 
 
+def _build_2d_abcd_matchings(cells: Sequence[Tuple[int, int]]) -> List[List[Tuple[int, int]]]:
+    """Build planar 4-color edge matchings (A, B horizontal; C, D vertical) on 2D coordinates."""
+    idx_of = {(int(r), int(c)): i for i, (r, c) in enumerate(cells)}
+    mA, mB, mC, mD = [], [], [], []
+    for r, c in cells:
+        u = idx_of[(r, c)]
+        if (r, c + 1) in idx_of:
+            v = idx_of[(r, c + 1)]
+            e = (u, v) if u < v else (v, u)
+            (mA if c % 2 == 0 else mB).append(e)
+        if (r + 1, c) in idx_of:
+            v = idx_of[(r + 1, c)]
+            e = (u, v) if u < v else (v, u)
+            (mC if r % 2 == 0 else mD).append(e)
+    return [m for m in (mA, mB, mC, mD) if m]
+
+
+def _factor_rect(n: int, prefer_tall: bool = False) -> Tuple[int, int]:
+    """Return (rows, cols) >= (2, 2) with rows * cols >= n minimizing slack then aspect ratio."""
+    best: Optional[Tuple[int, int, int, int]] = None
+    for r in range(2, n + 1):
+        c = math.ceil(n / r)
+        if c < 2 and n >= 4:
+            continue
+        slack = r * c - n
+        asp = abs(r - c)
+        pref = 0 if ((r >= c) == prefer_tall) else 1
+        key = (slack, asp, pref, r)
+        if best is None or key < best:
+            best = key
+    if best is None:
+        return (2, max(2, math.ceil(n / 2)))
+    return best[3], math.ceil(n / best[3])
+
+
+def _select_otoc_pair(
+    n_qubits: int,
+    edges: Sequence[Tuple[int, int]],
+    otoc_dist: int,
+    chip_of: Optional[Sequence[int]] = None,
+    cells: Optional[Sequence[Tuple[int, int]]] = None,
+) -> Tuple[int, int, int]:
+    """Select (qm, qb) at BFS distance otoc_dist (or graph diameter when <= 0), returning (qm, qb, full_diam)."""
+    all_dists = [_bfs_distances(n_qubits, edges, src) for src in range(n_qubits)]
+    full_diam = max(max(row) for row in all_dists)
+    if otoc_dist <= 0:
+        best_key = (-1, -1, 0, 0)
+        best_pair = (0, 1)
+        for s in range(n_qubits):
+            for t in range(s + 1, n_qubits):
+                d = all_dists[s][t]
+                if d < best_key[0]:
+                    continue
+                cross = 1 if (chip_of is not None and chip_of[s] != chip_of[t]) else 0
+                key = (d, cross, -s, -t)
+                if key > best_key:
+                    best_key = key
+                    best_pair = (s, t)
+        return best_pair[0], best_pair[1], full_diam
+
+    target_d = min(int(otoc_dist), full_diam)
+    if cells:
+        mid_r = sum(r for r, _ in cells) / len(cells)
+        mid_c = sum(c for _, c in cells) / len(cells)
+    else:
+        mid_r = mid_c = 0.0
+
+    best_score: Optional[Tuple[Any, ...]] = None
+    best_st = (0, 1)
+    for s in range(n_qubits):
+        for t in range(s + 1, n_qubits):
+            if all_dists[s][t] != target_d:
+                continue
+            cross = 1 if (chip_of is not None and chip_of[s] != chip_of[t]) else 0
+            if cells:
+                rs, cs = cells[s]
+                rt, ct = cells[t]
+                straddle_c = 1 if ((cs - mid_c) * (ct - mid_c) <= 0.0) else 0
+                center_dist = abs(0.5 * (rs + rt) - mid_r) + abs(0.5 * (cs + ct) - mid_c)
+                sc = (cross, straddle_c, -round(center_dist, 4), -s, -t)
+            else:
+                sc = (cross, -s, -t)
+            if best_score is None or sc > best_score:
+                best_score = sc
+                best_st = (s, t)
+    return best_st[0], best_st[1], full_diam
+
+
 def build_matching_graph(
     n_qubits: int,
     degree: int = 5,
     topology: str = "rrg",
     graph_seed: int = 265284248,
+    l_couplers: int = 4,
+    otoc_dist: int = 0,
 ) -> Dict[str, Any]:
-    """Construct edge-colored interaction matchings plus diameter sites (qm, qb).
+    """Construct edge-colored interaction matchings plus probe sites (qm, qb).
 
     Supports:
-      * ``rrg``: edge-colored random d-regular (d matchings for even N; maximally
-        packed disjoint matchings if N is odd or N <= degree) approximating Helios
-        all-to-all expander connectivity.
-      * ``ring1d``: 1D nearest-neighbor ring (2 brickwork matchings) for baseline
-        high-bulk-to-boundary vs. expander comparisons in PyQrack.
+      * ``rrg``: edge-colored random d-regular expander (Helios architecture).
+      * ``ring1d``: 1D nearest-neighbor ring (2 brickwork matchings).
+      * ``grid2d``: 2D square/rectangular lattice with planar ABCD CZ matchings.
+      * ``nighthawk61``: IBM Nighthawk r2 (ibm_phoenix) 61-qubit 8x8 window minus [17, 55, 62] (arXiv:2609.28657, b9dd86b).
+      * ``nighthawk78``: IBM Nighthawk r2 (ibm_phoenix) 78-qubit 9x9 window minus [34, 62, 107] (arXiv:2609.28657, 33fbdd0).
+      * ``nighthawk_dual``: Dual-chiplet Nighthawk lattice joined by facing-border l-couplers (arXiv:2610.29986).
     """
     N = int(n_qubits)
     if N < 4:
         raise ValueError("n_qubits must be >= 4")
+
+    extra: Dict[str, Any] = {}
+    full_diam = 0
 
     if topology == "ring1d":
         even_m = [(2 * k, (2 * k + 1) % N) for k in range(N // 2)]
@@ -306,8 +412,12 @@ def build_matching_graph(
             [(min(u, v), max(u, v)) for u, v in odd_m],
         ]
         all_edges = sorted({e for m in matchings for e in m})
-        qm = 0
-        qb = N // 2
+        if otoc_dist > 0:
+            qm, qb, full_diam = _select_otoc_pair(N, all_edges, otoc_dist)
+        else:
+            qm = 0
+            qb = N // 2
+            full_diam = max(_bfs_distances(N, all_edges, 0))
     elif topology == "rrg":
         d_eff = min(degree, N - 1)
         rng = np.random.default_rng(graph_seed)
@@ -330,7 +440,6 @@ def build_matching_graph(
                     best_m = cand
                     break
             if best_m is None:
-                # Fallback greedy matching respecting degree constraint if N is tiny
                 avail = set(range(N))
                 cand = []
                 verts = rng.permutation(N).tolist()
@@ -351,18 +460,88 @@ def build_matching_graph(
             matchings.append(best_m)
         all_edges = sorted(used_edges)
 
-        # Find true graph diameter pair (qm, qb)
-        best_pair = (0, 1)
-        best_d = -1
-        for src in range(N):
-            dists = _bfs_distances(N, all_edges, src)
-            far = max(range(N), key=lambda v: dists[v])
-            if dists[far] > best_d:
-                best_d = dists[far]
-                best_pair = (src, far)
-        qm, qb = best_pair
+        if otoc_dist > 0:
+            qm, qb, full_diam = _select_otoc_pair(N, all_edges, otoc_dist)
+        else:
+            best_pair = (0, 1)
+            best_d = -1
+            for src in range(N):
+                dists = _bfs_distances(N, all_edges, src)
+                far = max(range(N), key=lambda v: dists[v])
+                if dists[far] > best_d:
+                    best_d = dists[far]
+                    best_pair = (src, far)
+            qm, qb = best_pair
+            full_diam = best_d
+    elif topology == "grid2d":
+        rows, cols = _factor_rect(N)
+        cells = [(i // cols, i % cols) for i in range(N)]
+        matchings = _build_2d_abcd_matchings(cells)
+        all_edges = sorted({e for m in matchings for e in m})
+        qm, qb, full_diam = _select_otoc_pair(N, all_edges, otoc_dist, cells=cells)
+        extra = {"cells": cells, "grid": [rows, cols], "l_couplers": []}
+    elif topology in ("nighthawk61", "nighthawk78"):
+        if topology == "nighthawk61":
+            max_n = 61
+            rows_rng, cols_rng = range(1, 9), range(2, 10)
+            drop = {17, 55, 62}
+        else:
+            max_n = 78
+            rows_rng, cols_rng = range(3, 12), range(0, 9)
+            drop = {34, 62, 107}
+        if N > max_n:
+            raise ValueError(f"{topology} supports N <= {max_n}, got N={N}")
+        dev_cols = 10 if topology == "nighthawk61" else 12
+        full_cells = [(r, c) for r in rows_rng for c in cols_rng if (dev_cols * r + c) not in drop]
+        cells = full_cells[:N]
+        phys_ids = [dev_cols * r + c for r, c in cells]
+        matchings = _build_2d_abcd_matchings(cells)
+        all_edges = sorted({e for m in matchings for e in m})
+        qm, qb, full_diam = _select_otoc_pair(N, all_edges, otoc_dist, cells=cells)
+        extra = {
+            "cells": cells,
+            "physical_ids": phys_ids,
+            "dropped_physical": sorted(drop),
+            "grid": [len(rows_rng), len(cols_rng)],
+            "l_couplers": [],
+        }
+    elif topology == "nighthawk_dual":
+        nA = N // 2
+        nB = N - nA
+        rA, cA = _factor_rect(nA, prefer_tall=(l_couplers >= 3))
+        rB, cB = _factor_rect(nB, prefer_tall=(l_couplers >= 3))
+        cellsA = [(i // cA, i % cA) for i in range(nA)]
+        cellsB = [(i // cB, cA + 1 + (i % cB)) for i in range(nB)]
+        cells = cellsA + cellsB
+        chip_of = [0] * nA + [1] * nB
+        matchings = _build_2d_abcd_matchings(cells)
+        # Facing border candidates: rightmost cell per row in A paired with leftmost cell in same row in B
+        idx_map = {rc: i for i, rc in enumerate(cells)}
+        facing = []
+        for r in range(min(rA, rB)):
+            u_cand = max((c for rr, c in cellsA if rr == r), default=-1)
+            v_cand = min((c for rr, c in cellsB if rr == r), default=-1)
+            if u_cand >= 0 and v_cand >= 0:
+                facing.append((idx_map[(r, u_cand)], idx_map[(r, v_cand)]))
+        n_links = max(1, min(int(l_couplers), len(facing)))
+        if n_links == len(facing):
+            l_edges = list(facing)
+        elif n_links == 1:
+            l_edges = [facing[len(facing) // 2]]
+        else:
+            idxs = sorted({round(k * (len(facing) - 1) / (n_links - 1)) for k in range(n_links)})
+            l_edges = [facing[idx] for idx in idxs]
+        if l_edges:
+            matchings.append([(min(u, v), max(u, v)) for u, v in l_edges])
+        all_edges = sorted({e for m in matchings for e in m})
+        qm, qb, full_diam = _select_otoc_pair(N, all_edges, otoc_dist, chip_of=chip_of, cells=cells)
+        extra = {
+            "cells": cells,
+            "chip_of": chip_of,
+            "l_couplers": [[int(u), int(v)] for u, v in l_edges],
+        }
     else:
-        raise ValueError(f"Unsupported topology '{topology}' (use 'rrg' or 'ring1d')")
+        raise ValueError(f"Unsupported topology '{topology}' (use {TOPOLOGIES})")
 
     dists_from_m = _bfs_distances(N, all_edges, qm)
     furthest_order = sorted(
@@ -379,8 +558,11 @@ def build_matching_graph(
         "qm": qm,
         "qb": qb,
         "diameter": dists_from_m[qb],
+        "otoc_dist": dists_from_m[qb],
+        "graph_diameter": full_diam,
         "furthest_order": furthest_order,
         "nearest_order": nearest_order,
+        **extra,
     }
 
 
@@ -1023,6 +1205,627 @@ def _apply_op_qrack(sim: Any, kind: str, qs: Tuple[int, ...], payload: Any) -> N
         raise ValueError(f"Unsupported gate op {kind} for PyQrack")
 
 
+_ACE_LINEAGE: Dict[str, Any] = {}
+_ACE_GEOM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+
+def _colocate_ace_authority(self: Any, lq1: Any, hq1: Any, lq2: Any, hq2: Any) -> None:
+    """Co-located boundary authority update (ported from nighthawk_qrack.py)."""
+    peers = self.__dict__.setdefault("_seam_partners", collections.defaultdict(set))
+    if len(hq1) > 1 and len(hq2) > 1 and lq1 is not None and lq2 is not None:
+        peers[lq1].add(lq2)
+        peers[lq2].add(lq1)
+    for lq, hq in ((lq1, hq1), (lq2, hq2)):
+        if lq is None or len(hq) < 2 or lq not in getattr(self, "_authority", {}):
+            continue
+        sims = {hq[i][0] for i in self._authority[lq]}
+        for peer in sorted(peers.get(lq, ())):
+            hp = self._unpack(peer)
+            new = {j for j, b in enumerate(hp) if b[0] in sims}
+            if new and new != set(self._authority.get(peer, range(len(hp)))):
+                self._authority[peer] = new
+
+
+def _install_ace_authority_rule(rule: str) -> None:
+    """Select ACE boundary repetition-code authority rule ('colocated' or 'lineage')."""
+    try:
+        from pyqrack import qrack_ace_backend as qab
+    except Exception:
+        return
+    cls = qab.QrackAceBackend
+    if "orig" not in _ACE_LINEAGE:
+        if not hasattr(cls, "_update_lineage"):
+            return
+        _ACE_LINEAGE["orig"] = cls._update_lineage
+    orig = _ACE_LINEAGE["orig"]
+    if rule == "lineage":
+        cls._update_lineage = orig
+        return
+    if rule != "colocated":
+        raise ValueError(f"Unknown ACE authority rule '{rule}'")
+
+    def colocated(self: Any, lq1: Any, hq1: Any, lq2: Any, hq2: Any) -> None:
+        orig(self, lq1, hq1, lq2, hq2)
+        if getattr(self, "is_boundary_repetition_code", False) and not getattr(self, "_in_gadget_capture", False):
+            _colocate_ace_authority(self, lq1, hq1, lq2, hq2)
+
+    cls._update_lineage = colocated
+
+
+def select_ace_geometry(
+    n_qubits: int,
+    topology: str = "rrg",
+    ace_lrc: int = 0,
+    ace_lrr: int = 0,
+    ace_torus: bool = False,
+    ace_max_width: int = 28,
+    ace_error_detection: bool = False,
+    ace_boundary_rep: bool = False,
+    ace_crossbars: bool = True,
+) -> Dict[str, Any]:
+    """Select an ACE multi-patch (lrc, lrr) layout minimizing seam couplers within ace_max_width."""
+    _need_qrack()
+    is_1d = topology == "ring1d"
+    eff_torus = True if (is_1d and not ace_torus and ace_lrc == 0) else bool(ace_torus)
+    key = (n_qubits, is_1d, ace_lrc, ace_lrr, eff_torus, ace_max_width, ace_error_detection, ace_boundary_rep, ace_crossbars)
+    if key in _ACE_GEOM_CACHE:
+        return _ACE_GEOM_CACHE[key]
+
+    best: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+    fallback: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+    if ace_lrc > 0 and ace_lrr > 0:
+        cand_pairs = [(ace_lrc, ace_lrr)]
+    elif is_1d:
+        cand_pairs = [(c, 1) for c in range(2, min(n_qubits, 8) + 1)] + [(2, 2)]
+    else:
+        max_r = min(8, max(2, n_qubits))
+        cand_pairs = [(c, r) for r in range(2, max_r + 1) for c in range(2, max_r + 1)]
+
+    for lrc, lrr in cand_pairs:
+        try:
+            sim = QrackAceBackend(
+                int(n_qubits),
+                long_range_columns=int(lrc),
+                long_range_rows=int(lrr),
+                is_torus=bool(eff_torus),
+                is_1d_chain=bool(is_1d),
+                is_gpu=False,
+                is_error_detection=bool(ace_error_detection),
+                is_boundary_repetition_code=bool(ace_boundary_rep),
+                use_crossbars=bool(ace_crossbars),
+            )
+            unpack = [sim._unpack(lq) for lq in range(n_qubits)]
+            sims_list = getattr(sim, "sim", None)
+            if sims_list:
+                widths = sorted((int(x.num_qubits()) for x in sims_list), reverse=True)
+            else:
+                cnts = collections.Counter(sid for u in unpack for sid, _ in u)
+                widths = sorted(cnts.values(), reverse=True)
+            bnd_sites = frozenset(lq for lq, u in enumerate(unpack) if len(u) > 1)
+            bnd = len(bnd_sites)
+            patch_map = collections.Counter(sid for u in unpack for sid, _ in u)
+            if bnd > 0 and len(patch_map) > 1:
+                patches = len(patch_map) - (1 if ace_crossbars else 0)
+            else:
+                patches = len(patch_map)
+            widest = max(widths) if widths else n_qubits
+            ratio = (n_qubits - bnd) / bnd if bnd > 0 else 0.0
+            cmap = frozenset(sim.get_logical_coupling_map())
+            info = {
+                "lrc": int(lrc),
+                "lrr": int(lrr),
+                "is_torus": bool(eff_torus),
+                "is_1d_chain": bool(is_1d),
+                "patches": max(1, int(patches)),
+                "widest_patch": int(widest),
+                "boundary_qubits": int(bnd),
+                "bulk_to_boundary": float(ratio),
+                "bnd_sites": bnd_sites,
+                "site_sims": [frozenset(sid for sid, _ in u) for u in unpack],
+                "cmap": cmap,
+            }
+            is_multi = 1 if (patches >= 2 and bnd > 0) else 0
+            fb_score = (is_multi, -abs(widest - ace_max_width), -widest, ratio, -lrc, -lrr)
+            if fallback is None or fb_score > fallback[0]:
+                fallback = (fb_score, info)
+            if ace_lrc > 0 and ace_lrr > 0:
+                best = ((1,), info)
+                break
+            if is_multi and widest <= ace_max_width:
+                sc = (ratio, -abs(patches - 2), -widest, -lrc, -lrr)
+                if best is None or sc > best[0]:
+                    best = (sc, info)
+        except Exception:
+            continue
+
+    chosen = best[1] if best is not None else (fallback[1] if fallback is not None else None)
+    if chosen is None:
+        raise RuntimeError(f"Failed to configure QrackAceBackend for n_qubits={n_qubits}")
+    _ACE_GEOM_CACHE[key] = chosen
+    return chosen
+
+
+def place_qubits_on_ace(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    cmap: frozenset,
+    bnd_sites: frozenset,
+    mode: str = "anneal",
+    seed: int = 42,
+) -> List[int]:
+    """Map logical qubits to ACE sites, optionally via 2-opt annealing to minimize uncoupled/seam weight."""
+    if mode == "natural":
+        return list(range(n_qubits))
+    coup_w: Dict[Tuple[int, int], int] = collections.Counter()
+    for kind, qs, _ in ops:
+        if kind in ("rzz", "u1") and len(qs) == 2 and qs[0] != qs[1]:
+            u, v = (qs[0], qs[1]) if qs[0] < qs[1] else (qs[1], qs[0])
+            coup_w[(u, v)] += 1
+    if not coup_w:
+        return list(range(n_qubits))
+
+    adj_w: List[List[Tuple[int, int]]] = [[] for _ in range(n_qubits)]
+    for (u, v), w in coup_w.items():
+        adj_w[u].append((v, w))
+        adj_w[v].append((u, w))
+
+    q_to_s = list(range(n_qubits))
+
+    def _edge_cost(sa: int, sb: int) -> int:
+        c = 0 if (sa, sb) in cmap else 1000
+        if sa in bnd_sites:
+            c += 12
+        if sb in bnd_sites:
+            c += 12
+        return c
+
+    def _node_cost(q: int, sq: int, override_q: int = -1, override_sq: int = -1) -> int:
+        tot = 0
+        for nb, w in adj_w[q]:
+            s_nb = override_sq if nb == override_q else q_to_s[nb]
+            tot += w * _edge_cost(sq, s_nb)
+        return tot
+
+    rng = np.random.default_rng(seed)
+    nodes = [q for q in range(n_qubits) if adj_w[q]]
+    if len(nodes) < 2:
+        return q_to_s
+
+    for _ in range(min(400, 12 * n_qubits)):
+        u = int(nodes[int(rng.integers(len(nodes)))])
+        v = int(rng.integers(n_qubits))
+        if u == v:
+            continue
+        su, sv = q_to_s[u], q_to_s[v]
+        before = _node_cost(u, su) + _node_cost(v, sv, u, su)
+        after = _node_cost(u, sv, v, su) + _node_cost(v, su, u, sv)
+        if after < before:
+            q_to_s[u], q_to_s[v] = sv, su
+    return q_to_s
+
+
+def _shortest_cmap_path(cmap: frozenset, n_sites: int, src: int, dst: int) -> Optional[List[int]]:
+    if src == dst:
+        return [src]
+    adj: List[List[int]] = [[] for _ in range(n_sites)]
+    for a, b in cmap:
+        if 0 <= a < n_sites and 0 <= b < n_sites and a != b:
+            adj[a].append(b)
+    prev = [-1] * n_sites
+    prev[src] = src
+    dq: collections.deque[int] = collections.deque([src])
+    while dq:
+        cur = dq.popleft()
+        if cur == dst:
+            path = []
+            while True:
+                path.append(cur)
+                if cur == src:
+                    break
+                cur = prev[cur]
+            path.reverse()
+            return path
+        for nxt in adj[cur]:
+            if prev[nxt] == -1:
+                prev[nxt] = cur
+                dq.append(nxt)
+    return None
+
+
+def run_otoc_ace(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    init_qubits: Sequence[int],
+    qm: int,
+    z_psi: int = 1,
+    gpu: bool = False,
+    ace_max_width: int = 28,
+    ace_lrc: int = 0,
+    ace_lrr: int = 0,
+    ace_torus: bool = False,
+    ace_error_detection: bool = False,
+    ace_boundary_rep: bool = False,
+    ace_authority: str = "colocated",
+    ace_layout: str = "anneal",
+    topology: str = "rrg",
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Run OTOC circuit on PyQrack QrackAceBackend with annealed site placement & seam cut-load stats."""
+    _need_qrack()
+    t0 = time.perf_counter()
+    if ace_boundary_rep:
+        _install_ace_authority_rule(ace_authority)
+    else:
+        _install_ace_authority_rule("lineage")
+
+    # Compile any uncompiled u1 blocks into native {u3, rzz}
+    nat_ops = compile_ops_to_trapped_ion(ops, n_qubits) if any(k == "u1" for k, _, _ in ops) else ops
+    geom = select_ace_geometry(
+        n_qubits,
+        topology=topology,
+        ace_lrc=ace_lrc,
+        ace_lrr=ace_lrr,
+        ace_torus=ace_torus,
+        ace_max_width=ace_max_width,
+        ace_error_detection=ace_error_detection,
+        ace_boundary_rep=ace_boundary_rep,
+        ace_crossbars=True,
+    )
+    q_to_s = place_qubits_on_ace(
+        n_qubits,
+        nat_ops,
+        geom["cmap"],
+        geom["bnd_sites"],
+        mode=ace_layout,
+        seed=seed,
+    )
+
+    sim = QrackAceBackend(
+        int(n_qubits),
+        long_range_columns=int(geom["lrc"]),
+        long_range_rows=int(geom["lrr"]),
+        is_torus=bool(geom["is_torus"]),
+        is_1d_chain=bool(geom["is_1d_chain"]),
+        is_gpu=bool(gpu),
+        is_error_detection=bool(ace_error_detection),
+        is_boundary_repetition_code=bool(ace_boundary_rep),
+        use_crossbars=True,
+    )
+    cmap = geom["cmap"]
+    bnd_sites = geom["bnd_sites"]
+    site_sims = geom["site_sims"]
+    route_cache: Dict[Tuple[int, int], Optional[List[int]]] = {}
+
+    def _is_seam_pair(sa: int, sb: int) -> bool:
+        return (sa in bnd_sites) or (sb in bnd_sites) or not bool(site_sims[sa] & site_sims[sb])
+
+    for q in init_qubits:
+        sim.x(q_to_s[q])
+
+    seam_rzz = 0
+    routed_swaps = 0
+    for kind, qs, payload in nat_ops:
+        if kind == "x":
+            sim.x(q_to_s[qs[0]])
+        elif kind == "z":
+            sim.z(q_to_s[qs[0]])
+        elif kind == "rz":
+            sim.u(q_to_s[qs[0]], 0.0, 0.0, float(payload))
+        elif kind == "u3":
+            th, ph, la = payload
+            sim.u(q_to_s[qs[0]], float(th), float(ph), float(la))
+        elif kind == "rzz":
+            sa, sb = q_to_s[qs[0]], q_to_s[qs[1]]
+            th = float(payload)
+            if (sa, sb) in cmap:
+                if _is_seam_pair(sa, sb):
+                    seam_rzz += 1
+                sim.mcx([sa], sb)
+                sim.u(sb, 0.0, 0.0, th)
+                sim.mcx([sa], sb)
+            else:
+                pk = (sa, sb)
+                if pk not in route_cache:
+                    route_cache[pk] = _shortest_cmap_path(cmap, n_qubits, sa, sb)
+                path = route_cache[pk]
+                if path is None or len(path) < 2:
+                    seam_rzz += 1
+                    sim.mcx([sa], sb)
+                    sim.u(sb, 0.0, 0.0, th)
+                    sim.mcx([sa], sb)
+                else:
+                    for idx in range(len(path) - 2):
+                        u_s, v_s = path[idx], path[idx + 1]
+                        if _is_seam_pair(u_s, v_s):
+                            routed_swaps += 2
+                        sim.swap(u_s, v_s)
+                    u_l, v_l = path[-2], path[-1]
+                    if _is_seam_pair(u_l, v_l):
+                        seam_rzz += 1
+                    sim.mcx([u_l], v_l)
+                    sim.u(v_l, 0.0, 0.0, th)
+                    sim.mcx([u_l], v_l)
+                    for idx in range(len(path) - 3, -1, -1):
+                        sim.swap(path[idx], path[idx + 1])
+        else:
+            raise ValueError(f"Unsupported ACE gate op {kind}")
+
+    p1 = float(sim.prob(q_to_s[qm]))
+    if not math.isfinite(p1):
+        raise RuntimeError("QrackAceBackend returned non-finite prob (re-run with --no-ace-error-detection)")
+    exp_z = 1.0 - 2.0 * p1
+    dt = time.perf_counter() - t0
+    cut_load_x = (seam_rzz + routed_swaps) / max(1, n_qubits)
+    return {
+        "engine": "ace",
+        "val": float(z_psi) * exp_z,
+        "exp_z": float(exp_z),
+        "seconds": round(dt, 4),
+        "patches": geom["patches"],
+        "widest_patch": geom["widest_patch"],
+        "boundary_qubits": geom["boundary_qubits"],
+        "bulk_to_boundary": round(geom["bulk_to_boundary"], 4),
+        "lrc": geom["lrc"],
+        "lrr": geom["lrr"],
+        "ace_layout": ace_layout,
+        "seam_rzz": seam_rzz,
+        "routed_swaps": routed_swaps,
+        "cut_load_x": round(cut_load_x, 4),
+        "cut_fit_f": round(math.exp(-0.108 * (cut_load_x ** 2)), 4),
+    }
+
+
+def _bfs_bridge_order(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    qm: int,
+    graph: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[int], List[int]]:
+    """Return (perm, inv_perm) ordering qubits to keep cuts minimal for QrackBridge patches."""
+    edges: set[Tuple[int, int]] = set()
+    if graph is not None and graph.get("edges"):
+        for u, v in graph["edges"]:
+            edges.add((min(int(u), int(v)), max(int(u), int(v))))
+    for kind, qs, _ in ops:
+        if kind in ("rzz", "u1") and len(qs) == 2 and qs[0] != qs[1]:
+            u, v = qs[0], qs[1]
+            edges.add((min(u, v), max(u, v)))
+    dists = _bfs_distances(n_qubits, sorted(edges), qm) if edges else list(range(n_qubits))
+    if graph is not None and "chip_of" in graph and len(graph["chip_of"]) == n_qubits:
+        chip_of = graph["chip_of"]
+        order = sorted(range(n_qubits), key=lambda q: (chip_of[q], dists[q], q))
+    else:
+        order = sorted(range(n_qubits), key=lambda q: (dists[q], q))
+    wire_of = [0] * n_qubits
+    for wire_idx, orig_q in enumerate(order):
+        wire_of[orig_q] = wire_idx
+    return order, wire_of
+
+
+def partition_loom_chips(
+    n_qubits: int,
+    n_chips: int,
+    graph: Optional[Dict[str, Any]] = None,
+    qm: int = 0,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]] = (),
+) -> List[int]:
+    """Assign each qubit to one of n_chips balanced spatial or graph-contiguous chiplets."""
+    if n_chips <= 1:
+        return [0] * n_qubits
+    if graph is not None and "chip_of" in graph and len(graph["chip_of"]) == n_qubits:
+        uniq = sorted(set(graph["chip_of"]))
+        if len(uniq) == n_chips and uniq == list(range(n_chips)):
+            return list(graph["chip_of"])
+    if graph is not None and "cells" in graph and len(graph["cells"]) == n_qubits:
+        cells = graph["cells"]
+        rb = max(d for d in range(1, int(math.isqrt(n_chips)) + 1) if n_chips % d == 0)
+        cb = n_chips // rb
+        by_row = sorted(range(n_qubits), key=lambda q: (cells[q][0], cells[q][1], q))
+        chip_of = [0] * n_qubits
+        row_splits = np.array_split(np.asarray(by_row, dtype=int), rb)
+        cid = 0
+        for band in row_splits:
+            by_col = sorted(band.tolist(), key=lambda q: (cells[q][1], cells[q][0], q))
+            for tile in np.array_split(np.asarray(by_col, dtype=int), cb):
+                for q in tile.tolist():
+                    chip_of[q] = cid
+                cid += 1
+        return chip_of
+
+    _, _ = _bfs_bridge_order(n_qubits, ops, qm, graph=graph)
+    order, _ = _bfs_bridge_order(n_qubits, ops, qm, graph=graph)
+    chip_of = [0] * n_qubits
+    for cid, sl in enumerate(np.array_split(np.asarray(order, dtype=int), n_chips)):
+        for q in sl.tolist():
+            chip_of[q] = cid
+    return chip_of
+
+
+def run_otoc_loom(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
+    init_qubits: Sequence[int],
+    qm: int,
+    z_psi: int = 1,
+    loom_mode: str = "ghost",
+    loom_chips: int = 2,
+    loom_inside: str = "qrack",
+    ghost_hops: int = 1,
+    ghost_max_width: int = 26,
+    loom_readout: str = "home",
+    ace_max_width: int = 16,
+    ace_error_detection: bool = False,
+    gpu: bool = False,
+    seed: int = 42,
+    graph: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run U(1) OTOC on the multi-chip Ghost/Mean-Field/Sample/Cut Loom coordinator."""
+    _need_qrack()
+    t0 = time.perf_counter()
+    nat_ops = compile_ops_to_trapped_ion(ops, n_qubits) if any(k == "u1" for k, _, _ in ops) else ops
+    n_chips = max(1, min(int(loom_chips), n_qubits))
+    chip_of = partition_loom_chips(n_qubits, n_chips, graph=graph, qm=qm, ops=nat_ops)
+
+    chip_members: List[List[int]] = [[] for _ in range(n_chips)]
+    local_of = [0] * n_qubits
+    for q in range(n_qubits):
+        c = chip_of[q]
+        local_of[q] = len(chip_members[c])
+        chip_members[c].append(q)
+    chip_widths = [len(m) for m in chip_members]
+
+    # Build coupler degree/weight adjacency for greedy multi-hop ghost allocation
+    adj_w: List[collections.Counter] = [collections.Counter() for _ in range(n_qubits)]
+    for kind, qs, _ in nat_ops:
+        if kind == "rzz" and len(qs) == 2 and qs[0] != qs[1]:
+            adj_w[qs[0]][qs[1]] += 1
+            adj_w[qs[1]][qs[0]] += 1
+    if graph is not None and graph.get("edges"):
+        for u, v in graph["edges"]:
+            if adj_w[u][v] == 0:
+                adj_w[u][v] = 1
+                adj_w[v][u] = 1
+
+    ghost_of: Dict[int, List[Tuple[int, int]]] = {}
+    if loom_mode == "ghost" and ghost_hops >= 1:
+        for c in range(n_chips):
+            held = set(chip_members[c])
+            for _hop in range(int(ghost_hops)):
+                cand_scores: Dict[int, int] = collections.Counter()
+                for q in held:
+                    for nb, w in adj_w[q].items():
+                        if nb not in held:
+                            cand_scores[nb] += w
+                for nb, _ in sorted(cand_scores.items(), key=lambda kv: (-kv[1], kv[0])):
+                    if chip_widths[c] >= int(ghost_max_width):
+                        break
+                    ghost_of.setdefault(nb, []).append((c, chip_widths[c]))
+                    chip_widths[c] += 1
+                    held.add(nb)
+
+    if loom_inside == "ace":
+        sims = []
+        for w in chip_widths:
+            g_c = select_ace_geometry(
+                max(4, w),
+                topology="grid2d",
+                ace_max_width=ace_max_width,
+                ace_error_detection=ace_error_detection,
+            )
+            sims.append(
+                QrackAceBackend(
+                    int(w),
+                    long_range_columns=int(g_c["lrc"]),
+                    long_range_rows=int(g_c["lrr"]),
+                    is_torus=False,
+                    is_gpu=bool(gpu),
+                    is_error_detection=bool(ace_error_detection),
+                    is_boundary_repetition_code=False,
+                    use_crossbars=True,
+                )
+            )
+    else:
+        sims = [_make_qrack_sim(w, gpu=gpu, bdd=False, sdrp=0.0) for w in chip_widths]
+
+    def _reps(q: int) -> List[Tuple[int, int]]:
+        return [(chip_of[q], local_of[q])] + ghost_of.get(q, [])
+
+    def _apply_1q_all(fn_name: str, q: int, *fargs: float) -> None:
+        for c, lq in _reps(q):
+            getattr(sims[c], fn_name)(lq, *fargs)
+
+    for q in init_qubits:
+        _apply_1q_all("x", q)
+
+    srng = np.random.default_rng(int(seed))
+    cross_chip_rzz = 0
+    ghosted_rzz = 0
+    meanfield_rzz = 0
+    drifts: List[float] = []
+
+    for kind, qs, payload in nat_ops:
+        if kind == "x":
+            _apply_1q_all("x", qs[0])
+        elif kind == "z":
+            _apply_1q_all("z", qs[0])
+        elif kind == "rz":
+            th = float(payload)
+            for c, lq in _reps(qs[0]):
+                if loom_inside == "ace":
+                    sims[c].u(lq, 0.0, 0.0, th)
+                else:
+                    sims[c].r(Pauli.PauliZ, th, lq)
+        elif kind == "u3":
+            th, ph, la = payload
+            _apply_1q_all("u", qs[0], float(th), float(ph), float(la))
+        elif kind == "rzz":
+            u, v = qs
+            th = float(payload)
+            is_cross = chip_of[u] != chip_of[v]
+            if is_cross:
+                cross_chip_rzz += 1
+            if loom_mode == "cut" and is_cross:
+                continue
+            ra = dict(_reps(u))
+            rb = dict(_reps(v))
+            for c in sorted(set(ra) | set(rb)):
+                if c in ra and c in rb:
+                    if is_cross:
+                        ghosted_rzz += 1
+                    sa, sb = ra[c], rb[c]
+                    if loom_inside != "ace" and hasattr(sims[c], "phase_parity"):
+                        sims[c].phase_parity(th, [sa, sb])
+                    else:
+                        sims[c].mcx([sa], sb)
+                        sims[c].u(sb, 0.0, 0.0, th)
+                        sims[c].mcx([sa], sb)
+                else:
+                    here, other = (ra[c], v) if c in ra else (rb[c], u)
+                    p1 = float(sims[chip_of[other]].prob(local_of[other]))
+                    for gc, glq in ghost_of.get(other, []):
+                        drifts.append(abs(float(sims[gc].prob(glq)) - p1))
+                    meanfield_rzz += 1
+                    if loom_mode == "sample":
+                        ang = -th if srng.random() < p1 else th
+                    else:
+                        ang = th * (1.0 - 2.0 * p1)
+                    if loom_inside == "ace":
+                        sims[c].u(here, 0.0, 0.0, ang)
+                    else:
+                        sims[c].r(Pauli.PauliZ, ang, here)
+        else:
+            raise ValueError(f"Unsupported loom op {kind}")
+
+    p_home = float(sims[chip_of[qm]].prob(local_of[qm]))
+    p_used = p_home
+    if loom_readout == "ghost" and qm in ghost_of:
+        gc, glq = ghost_of[qm][0]
+        p_used = float(sims[gc].prob(glq))
+    exp_z = 1.0 - 2.0 * p_used
+    dt = time.perf_counter() - t0
+    ghosts_per_chip = [w - len(m) for w, m in zip(chip_widths, chip_members)]
+    cut_load_x = cross_chip_rzz / max(1, n_qubits)
+    return {
+        "engine": "loom",
+        "val": float(z_psi) * exp_z,
+        "exp_z": float(exp_z),
+        "seconds": round(dt, 4),
+        "loom_mode": loom_mode,
+        "loom_chips": n_chips,
+        "loom_inside": loom_inside,
+        "ghost_hops": int(ghost_hops) if loom_mode == "ghost" else 0,
+        "chip_widths": chip_widths,
+        "widest_chip": max(chip_widths),
+        "ghosts_per_chip": ghosts_per_chip,
+        "total_ghosts": sum(ghosts_per_chip),
+        "cross_chip_rzz": cross_chip_rzz,
+        "ghosted_rzz": ghosted_rzz,
+        "meanfield_rzz": meanfield_rzz,
+        "mean_ghost_drift": round(float(np.mean(drifts)) if drifts else 0.0, 6),
+        "cut_load_x": round(cut_load_x, 4),
+    }
+
+
 def run_otoc_qrack(
     n_qubits: int,
     ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
@@ -1034,38 +1837,110 @@ def run_otoc_qrack(
     sdrp: float = 0.0,
     bonds: int = 4,
     seed: int = 42,
+    graph: Optional[Dict[str, Any]] = None,
+    bridge_patches: int = 2,
+    bridge_wrap: bool = False,
+    bridge_truncation: str = "greedy",
+    bridge_lazy_bonds: int = 0,
+    bridge_rzz: str = "cp1",
+    bridge_order: str = "bfs",
+    ace_max_width: int = 28,
+    ace_lrc: int = 0,
+    ace_lrr: int = 0,
+    ace_torus: bool = False,
+    ace_error_detection: bool = False,
+    ace_boundary_rep: bool = False,
+    ace_authority: str = "colocated",
+    ace_layout: str = "anneal",
+    loom_mode: str = "ghost",
+    loom_chips: int = 2,
+    loom_inside: str = "qrack",
+    ghost_hops: int = 1,
+    ghost_max_width: int = 26,
+    loom_readout: str = "home",
 ) -> Dict[str, Any]:
-    """Run OTOC circuit on PyQrack (qrack / qbdd / sdrp / bridge)."""
+    """Run OTOC circuit on PyQrack (qrack / qbdd / sdrp / ace / bridge / loom)."""
     _need_qrack()
+    topo = graph.get("topology", "rrg") if graph else "rrg"
+    if engine == "ace":
+        return run_otoc_ace(
+            n_qubits,
+            ops,
+            init_qubits,
+            qm,
+            z_psi=z_psi,
+            gpu=gpu,
+            ace_max_width=ace_max_width,
+            ace_lrc=ace_lrc,
+            ace_lrr=ace_lrr,
+            ace_torus=ace_torus,
+            ace_error_detection=ace_error_detection,
+            ace_boundary_rep=ace_boundary_rep,
+            ace_authority=ace_authority,
+            ace_layout=ace_layout,
+            topology=topo,
+            seed=seed,
+        )
+    if engine == "loom":
+        return run_otoc_loom(
+            n_qubits,
+            ops,
+            init_qubits,
+            qm,
+            z_psi=z_psi,
+            loom_mode=loom_mode,
+            loom_chips=loom_chips,
+            loom_inside=loom_inside,
+            ghost_hops=ghost_hops,
+            ghost_max_width=ghost_max_width,
+            loom_readout=loom_readout,
+            ace_max_width=ace_max_width,
+            ace_error_detection=ace_error_detection,
+            gpu=gpu,
+            seed=seed,
+            graph=graph,
+        )
+
     t0 = time.perf_counter()
     meta_extra: Dict[str, Any] = {}
 
     if engine == "bridge":
-        half = n_qubits // 2
-        if n_qubits % 2 != 0:
-            raise ValueError("bridge engine requires even n_qubits across 2 patches")
-        # Reindex wires so patch 0 holds qm side and patch 1 holds the other half
+        p_cnt = max(1, min(int(bridge_patches), n_qubits))
+        use_wrap = bool(bridge_wrap and p_cnt >= 3)
+        if bridge_order == "bfs":
+            _, wire_of = _bfs_bridge_order(n_qubits, ops, qm, graph=graph)
+        else:
+            wire_of = list(range(n_qubits))
+        seed64 = int(seed) & ((1 << 63) - 1)
         sim: Any = QrackBridge(
-            n_qubits,
+            int(n_qubits),
             max_bonds=int(bonds),
-            patches=2,
-            seed=int(seed),
+            patches=p_cnt,
+            wrap=use_wrap,
+            truncation=str(bridge_truncation),
+            lazy_bonds=int(bridge_lazy_bonds),
+            seed=seed64,
             is_tensor_network=False,
             is_schmidt_decompose=True,
             is_gpu=bool(gpu),
         )
         for q in init_qubits:
-            sim.x(q)
+            sim.x(wire_of[q])
         for kind, qs, payload in ops:
             if kind == "u1":
                 alpha, beta, gamma, V_su2 = _su2_from_u1(payload)
                 for nk, nqs, npay in u1_to_native_trapped_ion(alpha, beta, gamma, V_su2, (qs[0], qs[1])):
-                    _apply_bridge_op(sim, nk, nqs, npay)
+                    _apply_bridge_op(sim, nk, nqs, npay, rzz_mode=bridge_rzz, wire_map=wire_of)
             else:
-                _apply_bridge_op(sim, kind, qs, payload)
-        exp_z = 1.0 - 2.0 * float(sim.prob(qm))
+                _apply_bridge_op(sim, kind, qs, payload, rzz_mode=bridge_rzz, wire_map=wire_of)
+        exp_z = 1.0 - 2.0 * float(sim.prob(wire_of[qm]))
         meta_extra = {
             "bonds": int(bonds),
+            "bridge_patches": p_cnt,
+            "bridge_wrap": use_wrap,
+            "bridge_rzz": bridge_rzz,
+            "bridge_order": bridge_order,
+            "bridge_truncation": bridge_truncation,
             "truncations": int(sim.truncations),
             "peak_bonds": int(sim.peak_bonds),
             "fidelity_estimate": float(sim.fidelity_estimate),
@@ -1092,25 +1967,41 @@ def run_otoc_qrack(
     }
 
 
-def _apply_bridge_op(sim: "QrackBridge", kind: str, qs: Tuple[int, ...], payload: Any) -> None:
+def _apply_bridge_op(
+    sim: "QrackBridge",
+    kind: str,
+    qs: Tuple[int, ...],
+    payload: Any,
+    rzz_mode: str = "cp1",
+    wire_map: Optional[Sequence[int]] = None,
+) -> None:
+    def _w(q: int) -> int:
+        return int(wire_map[q]) if wire_map is not None else int(q)
+
     if kind == "x":
-        sim.x(qs[0])
+        sim.x(_w(qs[0]))
     elif kind == "z":
-        sim.z(qs[0])
+        sim.z(_w(qs[0]))
     elif kind == "rz":
         th = float(payload)
-        sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], qs[0])
+        sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], _w(qs[0]))
     elif kind == "u3":
         th, ph, la = payload
-        sim.u(qs[0], float(th), float(ph), float(la))
+        sim.u(_w(qs[0]), float(th), float(ph), float(la))
     elif kind == "rzz":
-        i, j = qs
+        i, j = _w(qs[0]), _w(qs[1])
         th = float(payload)
         if sim.patch_of(i) != sim.patch_of(j):
-            with sim.deferred():
-                sim.mcx([i], j)
-                sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
-                sim.mcx([i], j)
+            if rzz_mode == "cp1":
+                e0, e1 = cmath.exp(-0.5j * th), cmath.exp(0.5j * th)
+                sim.mtrx([e0, 0.0, 0.0, e1], i)
+                sim.mtrx([e0, 0.0, 0.0, e1], j)
+                sim.mcmtrx([i], [1.0, 0.0, 0.0, cmath.exp(-2.0j * th)], j)
+            else:
+                with sim.deferred():
+                    sim.mcx([i], j)
+                    sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
+                    sim.mcx([i], j)
         else:
             sim.mcx([i], j)
             sim.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], j)
@@ -1129,6 +2020,8 @@ def run_otoc_sector_native(
 ) -> Dict[str, Any]:
     """Run exact U(1) + X_B sparse sector statevector natively on native ops."""
     t0 = time.perf_counter()
+    if n_qubits > 64 or qm >= 64 or max(init_qubits, default=-1) >= 64:
+        raise ValueError("sector uint64 solver supports N <= 64; use --engine ace or --engine loom for N > 64")
     init_mask = 0
     for q in init_qubits:
         init_mask |= 1 << int(q)
@@ -1416,13 +2309,20 @@ def _write_jsonl(records: Sequence[Dict[str, Any]], out_path: Optional[str]) -> 
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    graph = build_matching_graph(
+        args.qubits,
+        degree=args.degree,
+        topology=args.topology,
+        graph_seed=args.graph_seed,
+        l_couplers=getattr(args, "l_couplers", 4),
+        otoc_dist=getattr(args, "otoc_dist", 0),
+    )
     fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
     echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
 
     q_list = args.charges if args.charges else list(range(args.qubits if args.z_psi == 1 else args.qubits + 1))
     use_ops: Any = echo_ops
-    if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "bridge"):
+    if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom"):
         use_ops = compile_ops_to_trapped_ion(echo_ops, args.qubits)
 
     if args.export_qasm:
@@ -1463,6 +2363,27 @@ def cmd_run(args: argparse.Namespace) -> None:
                 sdrp=args.sdrp,
                 bonds=args.bonds,
                 seed=args.gate_seed,
+                graph=graph,
+                bridge_patches=args.bridge_patches,
+                bridge_wrap=args.bridge_wrap,
+                bridge_truncation=args.bridge_truncation,
+                bridge_lazy_bonds=args.bridge_lazy_bonds,
+                bridge_rzz=args.bridge_rzz,
+                bridge_order=args.bridge_order,
+                ace_max_width=args.ace_max_width,
+                ace_lrc=args.ace_lrc,
+                ace_lrr=args.ace_lrr,
+                ace_torus=args.ace_torus,
+                ace_error_detection=args.ace_error_detection,
+                ace_boundary_rep=args.ace_boundary_rep,
+                ace_authority=args.ace_authority,
+                ace_layout=args.ace_layout,
+                loom_mode=args.loom_mode,
+                loom_chips=args.loom_chips,
+                loom_inside=args.loom_inside,
+                ghost_hops=args.ghost_hops,
+                ghost_max_width=args.ghost_max_width,
+                loom_readout=args.loom_readout,
             )
         th_v = th["c2"] if args.k == 1 else th["c4"]
         print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
@@ -1492,7 +2413,14 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_decomp(args: argparse.Namespace) -> None:
     """Measure Z_4 random phase-mask diagonal OTOC and compare vs Eq. (160) & Prop B.2.1."""
-    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    graph = build_matching_graph(
+        args.qubits,
+        degree=args.degree,
+        topology=args.topology,
+        graph_seed=args.graph_seed,
+        l_couplers=getattr(args, "l_couplers", 4),
+        otoc_dist=getattr(args, "otoc_dist", 0),
+    )
     fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
     q = args.q
     init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
@@ -1593,7 +2521,14 @@ def _postselect_charge_shots(
 
 def cmd_mitigate(args: argparse.Namespace) -> None:
     """Simulate Helios charge postselection & 1-parameter tail-anchored LOO shift."""
-    graph = build_matching_graph(args.qubits, degree=args.degree, topology=args.topology, graph_seed=args.graph_seed)
+    graph = build_matching_graph(
+        args.qubits,
+        degree=args.degree,
+        topology=args.topology,
+        graph_seed=args.graph_seed,
+        l_couplers=getattr(args, "l_couplers", 4),
+        otoc_dist=getattr(args, "otoc_dist", 0),
+    )
     fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
     echo_ops = compile_ops_to_trapped_ion(
         build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=2, light_cone=True),
@@ -2153,6 +3088,145 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
             }
         )
 
+    # 10. Nighthawk Dual-Chip l-Coupler Seam Engines Comparison (N=12, t=8, l_couplers=2, otoc_dist=1)
+    g_nd = build_matching_graph(12, topology="nighthawk_dual", l_couplers=2, otoc_dist=1, graph_seed=265284248)
+    fwd_nd = sample_forward_cycle_ops(12, 8, g_nd, gate_seed=11685)
+    ops_nd = compile_ops_to_trapped_ion(
+        build_echo_ops(fwd_nd, qb=g_nd["qb"], qm=g_nd["qm"], k_order=2, light_cone=True),
+        12,
+    )
+    for q_nd in range(12):
+        iq_nd = charge_qubits_for_q(g_nd, q_nd, z_psi=1)
+        ref_nd = run_otoc_qrack(12, ops_nd, iq_nd, g_nd["qm"], z_psi=1, engine="qrack", gpu=args.gpu, graph=g_nd)
+        seam_configs: List[Tuple[str, Dict[str, Any]]] = [
+            ("ace_natural", dict(engine="ace", ace_layout="natural", ace_error_detection=False, ace_max_width=10)),
+            ("ace_anneal", dict(engine="ace", ace_layout="anneal", ace_error_detection=False, ace_max_width=10)),
+            ("bridge_cx2_b2", dict(engine="bridge", bonds=2, bridge_rzz="cx2", bridge_order="natural")),
+            ("bridge_cp1_b2", dict(engine="bridge", bonds=2, bridge_rzz="cp1", bridge_order="bfs")),
+            ("loom_cut", dict(engine="loom", loom_mode="cut", loom_chips=2, ghost_hops=0)),
+            ("loom_mean", dict(engine="loom", loom_mode="mean", loom_chips=2, ghost_hops=0)),
+            ("loom_ghost_h1", dict(engine="loom", loom_mode="ghost", loom_chips=2, ghost_hops=1, ghost_max_width=12)),
+            ("loom_ghost_h2", dict(engine="loom", loom_mode="ghost", loom_chips=2, ghost_hops=2, ghost_max_width=12)),
+        ]
+        for eng_lbl, kw_e in seam_configs:
+            res_nd = run_otoc_qrack(
+                12,
+                ops_nd,
+                iq_nd,
+                g_nd["qm"],
+                z_psi=1,
+                gpu=args.gpu,
+                graph=g_nd,
+                seed=11685,
+                **kw_e,
+            )
+            records.append(
+                {
+                    "section": "nighthawk_seam_engines",
+                    "topology": "nighthawk_dual",
+                    "N": 12,
+                    "t": 8,
+                    "q": q_nd,
+                    "engine": eng_lbl,
+                    "val": res_nd["val"],
+                    "ref": ref_nd["val"],
+                    "abs_err": abs(res_nd["val"] - ref_nd["val"]),
+                    "seconds": res_nd["seconds"],
+                    "widest_sim": res_nd.get("widest_chip", res_nd.get("widest_patch", res_nd.get("n_qubits", 0))),
+                    "mean_ghost_drift": res_nd.get("mean_ghost_drift", 0.0),
+                    "cut_load_x": res_nd.get("cut_load_x", 0.0),
+                    "peak_bonds": res_nd.get("peak_bonds", 0),
+                }
+            )
+
+    # 11. 61-qubit IBM Nighthawk r2 (ibm_phoenix, b9dd86b) topology & U(1) OTOC sweep across engines (t=12)
+    g61 = build_matching_graph(61, topology="nighthawk61", otoc_dist=4, graph_seed=265284248)
+    chip61_map = partition_loom_chips(61, 6, graph=g61, qm=g61["qm"])
+    records.append(
+        {
+            "section": "nighthawk61_topology",
+            "N": 61,
+            "cells": g61["cells"],
+            "dropped_physical": g61["dropped_physical"],
+            "physical_ids": g61["physical_ids"],
+            "matchings": g61["matchings"],
+            "chip_of": chip61_map,
+            "qm": g61["qm"],
+            "qb": g61["qb"],
+            "diameter": g61["diameter"],
+            "graph_diameter": g61["graph_diameter"],
+        }
+    )
+    fwd61 = sample_forward_cycle_ops(61, 12, g61, gate_seed=11685)
+    ops61_raw = build_echo_ops(fwd61, qb=g61["qb"], qm=g61["qm"], k_order=2, light_cone=True)
+    ops61_ti = compile_ops_to_trapped_ion(ops61_raw, 61)
+    tail61_qs = (0, 1, 2, 58, 59, 60)
+    exact61_tails: Dict[int, float] = {}
+    for q61 in tail61_qs:
+        iq61 = charge_qubits_for_q(g61, q61, z_psi=1)
+        rs61 = run_otoc_sector_native(ops61_raw, iq61, g61["qm"], z_psi=1, n_qubits=61)
+        exact61_tails[q61] = rs61["val"]
+        th61 = exact_u1_otoc_theory(61, q61, z_psi=1)
+        records.append(
+            {
+                "section": "nighthawk61_otoc",
+                "N": 61,
+                "t": 12,
+                "q": q61,
+                "nu": q61 / 61.0,
+                "engine": "sector_exact",
+                "val": rs61["val"],
+                "c4_inf": th61["c4"],
+                "exact_tail": rs61["val"],
+                "abs_err_tail": 0.0,
+                "seconds": rs61["seconds"],
+                "peak_states": rs61["peak_states"],
+                "widest_sim": 61,
+                "mean_ghost_drift": 0.0,
+            }
+        )
+    sweep61_qs = (0, 1, 2, 8, 16, 24, 30, 38, 46, 52, 58, 59, 60)
+    eng61_specs: List[Tuple[str, Dict[str, Any]]] = [
+        ("loom_cut", dict(engine="loom", loom_mode="cut", loom_chips=6, ghost_hops=0, ghost_max_width=14)),
+        ("loom_mean", dict(engine="loom", loom_mode="mean", loom_chips=6, ghost_hops=0, ghost_max_width=14)),
+        ("loom_ghost", dict(engine="loom", loom_mode="ghost", loom_chips=6, ghost_hops=1, ghost_max_width=14)),
+        ("ace_patches", dict(engine="ace", ace_layout="anneal", ace_error_detection=False, ace_max_width=12)),
+    ]
+    for q61 in sweep61_qs:
+        iq61 = charge_qubits_for_q(g61, q61, z_psi=1)
+        th61 = exact_u1_otoc_theory(61, q61, z_psi=1)
+        ex_t = exact61_tails.get(q61)
+        for elbl, kw61 in eng61_specs:
+            r61 = run_otoc_qrack(
+                61,
+                ops61_ti,
+                iq61,
+                g61["qm"],
+                z_psi=1,
+                gpu=args.gpu,
+                graph=g61,
+                seed=11685,
+                **kw61,
+            )
+            records.append(
+                {
+                    "section": "nighthawk61_otoc",
+                    "N": 61,
+                    "t": 12,
+                    "q": q61,
+                    "nu": q61 / 61.0,
+                    "engine": elbl,
+                    "val": r61["val"],
+                    "c4_inf": th61["c4"],
+                    "exact_tail": ex_t,
+                    "abs_err_tail": abs(r61["val"] - ex_t) if ex_t is not None else None,
+                    "seconds": r61["seconds"],
+                    "widest_sim": r61.get("widest_chip", r61.get("widest_patch", 0)),
+                    "mean_ghost_drift": r61.get("mean_ghost_drift", 0.0),
+                    "cut_load_x": r61.get("cut_load_x", 0.0),
+                }
+            )
+
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with out_p.open("w", encoding="utf-8") as fh:
@@ -2162,10 +3236,10 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
 
 
 def cmd_selftest(args: argparse.Namespace) -> None:
-    """Run 8 deterministic verification checks covering theory, QASM, light cones, and PyQrack."""
+    """Run 12 deterministic verification checks covering theory, QASM, light cones, and Nighthawk seam engines."""
     _need_qrack()
     t0 = time.perf_counter()
-    print("[selftest] Starting 8-point trapped-ion U(1) OTOC verification...")
+    print("[selftest] Starting 12-point trapped-ion & Nighthawk U(1) OTOC verification...")
 
     # 1. Exact rational theory invariants & particle-hole symmetry
     for q in range(64):
@@ -2177,12 +3251,10 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             assert th_p["exact"]["c4_diag"] == th_ph["exact"]["c4_diag"], "Diag particle-hole failed"
     t50 = exact_u1_otoc_theory(64, 50, z_psi=1)
     assert t50["c4_diag"] < -0.5 and t50["c4_off"] > 0.45 and -0.10 < t50["c4"] < -0.04, f"N=64,q=50 mismatch: {t50}"
-    print("  [1/8] Exact Fraction closed forms (N=64 Theorem A.2.1/A.2.3/Prop B.2.1): PASS")
+    print("  [1/12] Exact Fraction closed forms (N=64 Theorem A.2.1/A.2.3/Prop B.2.1): PASS")
 
     # 2. U(1) 2Q gate -> native {u3, rzz} unitary equivalence
     rng = np.random.default_rng(123)
-    Hx = rx_mat(math.pi / 2.0)
-    Hy = ry_mat(-math.pi / 2.0)
     for _ in range(12):
         g = random_u1_gate(rng)
         a, b, c, V = _su2_from_u1(g["G"])
@@ -2197,7 +3269,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
         ph = np.vdot(U.ravel(), g["G"].ravel())
         ph /= abs(ph)
         assert np.linalg.norm(U * ph - g["G"]) < 1e-11
-    print("  [2/8] U(1) -> native {u3, rzz} 3-RZZ synthesis (<1e-11): PASS")
+    print("  [2/12] U(1) -> native {u3, rzz} 3-RZZ synthesis (<1e-11): PASS")
 
     # 3. Full vs causal light-cone reduced OTOC circuits (k=1 and k=2)
     g8 = build_matching_graph(8, degree=5, topology="rrg", graph_seed=265284248)
@@ -2210,7 +3282,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             r_full = run_otoc_qrack(8, full_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
             r_red = run_otoc_qrack(8, red_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
             assert abs(r_full["val"] - r_red["val"]) < 1e-5, f"Light cone mismatch k={k_ord}, q={q}"
-    print("  [3/8] Causal light-cone equivalence (full == pruned <1e-5): PASS")
+    print("  [3/12] Causal light-cone equivalence (full == pruned <1e-5): PASS")
 
     # 4. Cross-backend exactness: PyQrack (QrackSimulator) == vectorized U(1) sector solver
     for k_ord in (1, 2):
@@ -2221,7 +3293,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             rq = run_otoc_qrack(8, echo_ti, iq, g8["qm"], engine="qrack", gpu=args.gpu)
             rs = run_otoc_sector_native(echo_red, iq, g8["qm"], n_qubits=8)
             assert abs(rq["val"] - rs["val"]) < 1e-5, f"qrack vs sector mismatch: {rq} vs {rs}"
-    print("  [4/8] PyQrack QrackSimulator == U(1) sector solver (<1e-5): PASS")
+    print("  [4/12] PyQrack QrackSimulator == U(1) sector solver (<1e-5): PASS")
 
     # 5. Deep Haar convergence to Theorem A.2.1 & A.2.3 (20-seed ensemble)
     for k_ord, key in ((1, "c2"), (2, "c4")):
@@ -2236,7 +3308,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
         vals = [sums[q] / n_seeds for q in q_list]
         ths = [exact_u1_otoc_theory(8, q)[key] for q in q_list]
         assert max(abs(v - t) for v, t in zip(vals, ths)) < 0.05, f"Haar convergence miss k={k_ord}: {vals} vs {ths}"
-    print("  [5/8] Deep U(1) circuit ensemble convergence to Theorems A.2.1/A.2.3: PASS")
+    print("  [5/12] Deep U(1) circuit ensemble convergence to Theorems A.2.1/A.2.3: PASS")
 
     # 6. Z_4 random phase-mask decomposition vs exact Eq. (160) & opposite-sign cancellation (q > N/2)
     fwd6 = sample_forward_cycle_ops(6, 12, build_matching_graph(6, degree=5, topology="rrg"), gate_seed=42)
@@ -2258,7 +3330,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     ]
     assert abs(float(np.mean(z4_s)) - d_exact) < 0.08, f"Z4 diag mean {np.mean(z4_s)} vs {d_exact}"
     assert d_exact < 0.0 and (e_tot - d_exact) > 0.0, "Expected opposite-sign cancellation at q=5/6"
-    print("  [6/8] Z_4 phase-mask diagonal extraction & coherent cancellation: PASS")
+    print("  [6/12] Z_4 phase-mask diagonal extraction & coherent cancellation: PASS")
 
     # 7. Charge conservation postselection & Helios noise rejection check
     sim_clean = _make_qrack_sim(8, gpu=False)
@@ -2270,7 +3342,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     assert clean_ps["survival_rate"] == 1.0, f"Noiseless circuit leaked charge: {clean_ps}"
     noisy_ps = _postselect_charge_shots(sim_clean, 200, q=3, qm=g8["qm"], z_psi=1, p_leak_1=0.15, rng=np.random.default_rng(1))
     assert noisy_ps["survival_rate"] < 0.98, "Noisy leakage did not trigger charge postselection"
-    print("  [7/8] U(1) charge postselection (100% noiseless vs certified noisy rejection): PASS")
+    print("  [7/12] U(1) charge postselection (100% noiseless vs certified noisy rejection): PASS")
 
     # 8. OpenQASM 2 export + recovered sector round-trip vs PyQrack
     ti8 = compile_ops_to_trapped_ion(build_echo_ops(fwd8, g8["qb"], g8["qm"], k_order=2), 8)
@@ -2284,13 +3356,60 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     r_qasm_sec = run_otoc_sector_sym(sym_p, uf_p, iq5, g8["qm"], z_psi=1)
     r_qasm_qr = run_otoc_qrack(nq_p, ops_p, iq5, g8["qm"], engine="qrack", gpu=args.gpu)
     assert abs(r_qasm_sec["val"] - r_qasm_qr["val"]) < 1e-5
-    print("  [8/8] Split OpenQASM 2 export + U(1) gauge recovery vs PyQrack: PASS")
+    print("  [8/12] Split OpenQASM 2 export + U(1) gauge recovery vs PyQrack: PASS")
+
+    # 9. Nighthawk 61q & 78q ibm_phoenix topologies + dual l-coupler lattice + sector exact tail check
+    g61_st = build_matching_graph(61, topology="nighthawk61", otoc_dist=4, graph_seed=265284248)
+    assert len(g61_st["cells"]) == 61 and len(g61_st["edges"]) == 102 and g61_st["graph_diameter"] == 14
+    fwd61_st = sample_forward_cycle_ops(61, 12, g61_st, gate_seed=11685)
+    e61_st = build_echo_ops(fwd61_st, qb=g61_st["qb"], qm=g61_st["qm"], k_order=2, light_cone=True)
+    r61_q1 = run_otoc_sector_native(e61_st, charge_qubits_for_q(g61_st, 1), g61_st["qm"], n_qubits=61)
+    assert math.isfinite(r61_q1["val"]) and abs(r61_q1["norm"] - 1.0) < 1e-10
+    g78_st = build_matching_graph(78, topology="nighthawk78", otoc_dist=4)
+    assert len(g78_st["cells"]) == 78 and len(g78_st["l_couplers"]) == 0
+    g_nd_st = build_matching_graph(12, topology="nighthawk_dual", l_couplers=2, otoc_dist=1)
+    assert len(g_nd_st["l_couplers"]) == 2 and g_nd_st["chip_of"][g_nd_st["qm"]] != g_nd_st["chip_of"][g_nd_st["qb"]]
+    print("  [9/12] Nighthawk 61q/78q ibm_phoenix & dual l-coupler registers: PASS")
+
+    # 10. 1-bond CP QrackBridge vs 2-bond CX2 QrackBridge + odd-N multi-patch ring wrap
+    ops_1rzz = [("u3", (0,), (1.1, 0.3, 0.7)), ("u3", (4,), (0.9, -0.4, 0.2)), ("rzz", (0, 4), 0.83), ("u3", (0,), (0.5, 0.1, 0.2)), ("u3", (4,), (0.6, 0.4, -0.3))]
+    r_ref1 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="qrack", gpu=args.gpu)
+    r_cx2 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="bridge", bonds=4, bridge_rzz="cx2", bridge_order="natural", gpu=args.gpu)
+    r_cp1 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="bridge", bonds=4, bridge_rzz="cp1", bridge_order="natural", gpu=args.gpu)
+    assert abs(r_cx2["val"] - r_ref1["val"]) < 1e-5 and abs(r_cp1["val"] - r_ref1["val"]) < 1e-5
+    assert r_cp1["peak_bonds"] == 1 and r_cx2["peak_bonds"] == 2
+    g9_st = build_matching_graph(9, degree=4, topology="rrg", graph_seed=11)
+    r9_br = run_otoc_qrack(9, [("u3", (0,), (0.7, 0.1, 0.2)), ("rzz", (0, 8), 0.5), ("u3", (0,), (0.4, 0.2, 0.1))], [], 0, engine="bridge", bonds=2, bridge_patches=3, bridge_wrap=True, graph=g9_st, gpu=args.gpu)
+    assert math.isfinite(r9_br["val"]) and r9_br["bridge_patches"] == 3 and r9_br["bridge_wrap"] is True
+    print("  [10/12] QrackBridge 1-bond CP RZZ (1 vs 2 peak bonds) & odd-N 3-patch ring: PASS")
+
+    # 11. QrackAceBackend patch elision (2-opt annealed placement + cut_load_x)
+    g12_grid = build_matching_graph(12, topology="grid2d", otoc_dist=2)
+    fwd12_g = sample_forward_cycle_ops(12, 6, g12_grid, gate_seed=11685)
+    ops12_g = compile_ops_to_trapped_ion(build_echo_ops(fwd12_g, g12_grid["qb"], g12_grid["qm"], k_order=2), 12)
+    r12_ace = run_otoc_qrack(12, ops12_g, charge_qubits_for_q(g12_grid, 4), g12_grid["qm"], engine="ace", ace_layout="anneal", ace_error_detection=False, ace_max_width=10, gpu=args.gpu)
+    assert math.isfinite(r12_ace["val"]) and abs(r12_ace["val"]) <= 1.0 + 1e-6 and r12_ace["patches"] >= 2 and r12_ace["boundary_qubits"] > 0
+    print("  [11/12] QrackAceBackend multi-patch elision (2-opt anneal & cut_load_x): PASS")
+
+    # 12. Multi-chip Ghost Loom vs Mean-Field Loom vs Cut + multi-hop exact convergence
+    fwd_nd_st = sample_forward_cycle_ops(12, 8, g_nd_st, gate_seed=11685)
+    ops_nd_st = compile_ops_to_trapped_ion(build_echo_ops(fwd_nd_st, g_nd_st["qb"], g_nd_st["qm"], k_order=2), 12)
+    iq_nd_st = charge_qubits_for_q(g_nd_st, 8)
+    r_exact_nd = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="qrack", gpu=args.gpu, graph=g_nd_st)
+    r_cut_nd = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="loom", loom_mode="cut", loom_chips=2, ghost_hops=0, graph=g_nd_st, gpu=args.gpu)
+    r_mean_nd = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="loom", loom_mode="mean", loom_chips=2, ghost_hops=0, graph=g_nd_st, gpu=args.gpu)
+    r_ghost_h1 = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="loom", loom_mode="ghost", loom_chips=2, ghost_hops=1, ghost_max_width=12, graph=g_nd_st, gpu=args.gpu)
+    r_ghost_h3 = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="loom", loom_mode="ghost", loom_chips=2, ghost_hops=3, ghost_max_width=16, graph=g_nd_st, gpu=args.gpu)
+    e_h1, e_mn, e_ct = abs(r_ghost_h1["val"] - r_exact_nd["val"]), abs(r_mean_nd["val"] - r_exact_nd["val"]), abs(r_cut_nd["val"] - r_exact_nd["val"])
+    assert e_h1 < e_mn < e_ct, f"Expected ghost_h1 < mean < cut errors, got {e_h1}, {e_mn}, {e_ct}"
+    assert abs(r_ghost_h3["val"] - r_exact_nd["val"]) < 1e-4, f"3-hop full halo mismatch: {r_ghost_h3} vs {r_exact_nd}"
+    print("  [12/12] Ghost Loom hierarchy (ghost < mean < cut) & full-halo exactness: PASS")
 
     print(f"ALL SELFTESTS PASSED in {time.perf_counter() - t0:.2f}s")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Trapped-ion U(1) charge-conserving OTOC suite on PyQrack.")
+    p = argparse.ArgumentParser(description="Trapped-ion U(1) & Nighthawk charge-conserving OTOC suite on PyQrack.")
     p.add_argument("--gpu", action="store_true", help="Enable PyQrack OpenCL GPU backend")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -2300,19 +3419,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pt.add_argument("--step", type=int, default=1)
     pt.add_argument("--out", type=str, default=None)
 
-    pr = sub.add_parser("run", help="Run U(1) OTOC scan on PyQrack / QBDD / SDRP / Bridge / Sector")
+    pr = sub.add_parser("run", help="Run U(1) OTOC scan on PyQrack / QBDD / SDRP / ACE / Bridge / Loom / Sector")
     pr.add_argument("--qubits", type=int, default=10)
     pr.add_argument("--depth", type=int, default=8)
     pr.add_argument("--k", type=int, default=2, choices=[1, 2])
     pr.add_argument("--degree", type=int, default=5)
-    pr.add_argument("--topology", type=str, default="rrg", choices=["rrg", "ring1d"])
+    pr.add_argument("--topology", type=str, default="rrg", choices=list(TOPOLOGIES))
+    pr.add_argument("--l-couplers", type=int, default=4, help="Inter-chip l-couplers for nighthawk_dual")
+    pr.add_argument("--otoc-dist", type=int, default=0, help="Target BFS distance between (qm, qb); 0 = graph diameter")
     pr.add_argument("--graph-seed", type=int, default=265284248)
     pr.add_argument("--gate-seed", type=int, default=11685)
     pr.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
     pr.add_argument("--charges", type=int, nargs="*", default=None)
-    pr.add_argument("--engine", type=str, default="qrack", choices=["qrack", "qbdd", "sdrp", "bridge", "sector"])
+    pr.add_argument("--engine", type=str, default="qrack", choices=list(ENGINES))
     pr.add_argument("--sdrp", type=float, default=0.1)
     pr.add_argument("--bonds", type=int, default=4)
+    pr.add_argument("--bridge-patches", type=int, default=2)
+    pr.add_argument("--bridge-wrap", action="store_true")
+    pr.add_argument("--bridge-truncation", type=str, default="greedy", choices=["greedy", "born"])
+    pr.add_argument("--bridge-lazy-bonds", type=int, default=0)
+    pr.add_argument("--bridge-rzz", type=str, default="cp1", choices=["cp1", "cx2"])
+    pr.add_argument("--bridge-order", type=str, default="bfs", choices=["bfs", "natural"])
+    pr.add_argument("--ace-max-width", type=int, default=28)
+    pr.add_argument("--ace-lrc", type=int, default=0)
+    pr.add_argument("--ace-lrr", type=int, default=0)
+    pr.add_argument("--ace-torus", action="store_true")
+    pr.add_argument("--ace-error-detection", action="store_true", help="Enable ACE patch error-detection ancilla (off by default to avoid cycle-5 NaN)")
+    pr.add_argument("--no-ace-error-detection", dest="ace_error_detection", action="store_false")
+    pr.add_argument("--ace-boundary-rep", action="store_true")
+    pr.add_argument("--ace-authority", type=str, default="colocated", choices=["colocated", "lineage"])
+    pr.add_argument("--ace-layout", type=str, default="anneal", choices=["anneal", "natural"])
+    pr.add_argument("--loom", dest="loom_mode", type=str, default="ghost", choices=["ghost", "mean", "sample", "cut"])
+    pr.add_argument("--loom-chips", type=int, default=2)
+    pr.add_argument("--loom-inside", type=str, default="qrack", choices=["qrack", "ace"])
+    pr.add_argument("--ghost-hops", type=int, default=1)
+    pr.add_argument("--ghost-max-width", type=int, default=26)
+    pr.add_argument("--loom-readout", type=str, default="home", choices=["home", "ghost"])
     pr.add_argument("--no-light-cone", action="store_true")
     pr.add_argument("--transpile", action="store_true")
     pr.add_argument("--export-qasm", type=str, default=None)
@@ -2323,7 +3465,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pd.add_argument("--depth", type=int, default=8)
     pd.add_argument("--q", type=int, default=8)
     pd.add_argument("--degree", type=int, default=5)
-    pd.add_argument("--topology", type=str, default="rrg")
+    pd.add_argument("--topology", type=str, default="rrg", choices=list(TOPOLOGIES))
+    pd.add_argument("--l-couplers", type=int, default=4)
+    pd.add_argument("--otoc-dist", type=int, default=0)
     pd.add_argument("--graph-seed", type=int, default=265284248)
     pd.add_argument("--gate-seed", type=int, default=11685)
     pd.add_argument("--z-psi", type=int, default=1, choices=[-1, 1])
@@ -2335,7 +3479,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pm.add_argument("--qubits", type=int, default=10)
     pm.add_argument("--depth", type=int, default=8)
     pm.add_argument("--degree", type=int, default=5)
-    pm.add_argument("--topology", type=str, default="rrg")
+    pm.add_argument("--topology", type=str, default="rrg", choices=list(TOPOLOGIES))
+    pm.add_argument("--l-couplers", type=int, default=4)
+    pm.add_argument("--otoc-dist", type=int, default=0)
     pm.add_argument("--graph-seed", type=int, default=265284248)
     pm.add_argument("--gate-seed", type=int, default=11685)
     pm.add_argument("--shots", type=int, default=600)
@@ -2355,7 +3501,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pf.add_argument("--zip", type=str, default="/tmp/bq_u1_otoc_circuits.zip")
     pf.add_argument("--out", type=str, default=str(HERE / "data" / "u1_otoc_benchmark.jsonl"))
 
-    sub.add_parser("selftest", help="Run deterministic 8-check self-test suite")
+    sub.add_parser("selftest", help="Run deterministic 12-check self-test suite")
     return p
 
 

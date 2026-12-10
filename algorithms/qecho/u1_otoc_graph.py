@@ -93,7 +93,7 @@ def parse_cli_stdout_log(text: str) -> Dict[str, List[Dict[str, Any]]]:
             mode = "theory"
             continue
         m_run = re.match(
-            r"Circuit N=(\d+), t=(\d+), k=(\d+), topo=(\w+)\(d=(\d+)\), qm=(\d+), qb=(\d+), diam=(\d+), engine=(\w+)",
+            r"Circuit N=(\d+), t=(\d+), k=(\d+), topo=([A-Za-z0-9_]+)\(d=(\d+)\), qm=(\d+), qb=(\d+), diam=(\d+), engine=([A-Za-z0-9_]+)",
             ln,
         )
         if m_run:
@@ -874,6 +874,292 @@ def render_fig06_topology_lightcone(sections: Dict[str, List[Dict[str, Any]]], o
     plt.close(fig)
 
 
+def render_fig07_nighthawk_loom(sections: Dict[str, List[Dict[str, Any]]], out_path: Path) -> None:
+    """07: Nighthawk ACE patches, 1-bond QrackBridge, Ghost Loom, and 61q ibm_phoenix U(1) OTOCs."""
+    seam_rows = sections.get("nighthawk_seam_engines", [])
+    topo61 = sections.get("nighthawk61_topology", [])
+    otoc61 = sections.get("nighthawk61_otoc", [])
+    if not (seam_rows or topo61 or otoc61):
+        return
+
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        1,
+        3,
+        figsize=(18.4, 6.0),
+        dpi=180,
+        gridspec_kw={"width_ratios": [1.08, 1.02, 1.15]},
+    )
+
+    # Panel A: Dual-chip Nighthawk seam engines across q=0..11 (N=12, t=8)
+    if seam_rows:
+        styles_a = [
+            ("loom_cut", "Loom Cut (hops=0)", "#d62828", "o", ":", 1.6, 4.2),
+            ("loom_mean", "Loom Mean (hops=0)", "#f4a261", "s", "--", 1.8, 4.3),
+            ("loom_ghost_h1", "Ghost Loom (hops=1)", "#2a9d8f", "^", "-", 2.0, 5.0),
+            ("loom_ghost_h2", "Ghost Loom (hops=2)", "#1d3557", "*", "-", 2.1, 6.2),
+            ("ace_natural", "ACE Patches (natural)", "#9d4edd", "v", ":", 1.6, 4.3),
+            ("ace_anneal", "ACE Patches (2-opt anneal)", "#5a189a", "D", "-", 1.9, 4.5),
+            ("bridge_cx2_b2", "QrackBridge CX2", "#e76f51", "X", "--", 1.7, 4.8),
+            ("bridge_cp1_b2", "QrackBridge CP1", "#38b000", "P", "-", 1.9, 5.0),
+        ]
+        by_eng: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for r in seam_rows:
+            by_eng[str(r["engine"])].append(r)
+
+        floor_y = 1e-7
+        ax1.axhline(floor_y, color="#888888", lw=0.8, ls=":")
+        for key, lbl, col, mk, ls, lw, ms in styles_a:
+            sub = sorted(by_eng.get(key, []), key=lambda x: x["q"])
+            if not sub:
+                continue
+            qs = [int(r["q"]) for r in sub]
+            errs = [max(float(r["abs_err"]), floor_y) for r in sub]
+            if key.startswith("bridge_"):
+                pb = max(int(r.get("peak_bonds", 0)) for r in sub)
+                lbl = f"{lbl} (bonds={pb})"
+            elif key.startswith("ace_"):
+                mx = float(np.mean([float(r.get("cut_load_x", 0.0)) for r in sub]))
+                lbl = f"{lbl} (x={mx:.2f})"
+            ax1.plot(qs, errs, marker=mk, linestyle=ls, color=col, lw=lw, ms=ms, label=lbl, alpha=0.92)
+
+        ax1.set_yscale("log")
+        ax1.set_ylim(2e-4, 3.0)
+        all_qs = sorted({int(r["q"]) for r in seam_rows})
+        ax1.set_xticks(all_qs)
+        n_a = int(seam_rows[0]["N"])
+        t_a = int(seam_rows[0]["t"])
+        ax1.set_title(f"A. Dual-Chip $l$-Coupler Seam Error (N={n_a}, t={t_a})")
+        ax1.set_xlabel("Charge sector q")
+        ax1.set_ylabel(r"$|\mathcal{C}^{(4)}_{\mathrm{engine}} - \mathcal{C}^{(4)}_{\mathrm{SV}}|$ (log error)")
+        ax1.legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.15),
+            ncol=2,
+            fontsize=7.0,
+            frameon=True,
+            framealpha=0.94,
+        )
+        ax1.grid(alpha=0.25, which="both")
+    else:
+        ax1.text(0.5, 0.5, "No nighthawk_seam_engines data", ha="center", va="center", transform=ax1.transAxes)
+        ax1.axis("off")
+
+    # Panel B: nighthawk61 (ibm_phoenix, b9dd86b) 8x8 lattice + 6 Loom chips + [17, 55, 62] holes
+    if topo61:
+        gt = topo61[0]
+        cells = [tuple(rc) for rc in gt["cells"]]
+        chip_of = [int(c) for c in gt["chip_of"]]
+        qm, qb = int(gt["qm"]), int(gt["qb"])
+        matchings = gt["matchings"]
+        dropped = list(gt.get("dropped_physical", [17, 55, 62]))
+
+        r_min = min(r for r, _ in cells)
+        r_max = max(r for r, _ in cells)
+        c_min = min(c for _, c in cells)
+        c_max = max(c for _, c in cells)
+        cell_set = set(cells)
+        holes = sorted(
+            (r, c)
+            for r in range(r_min, r_max + 1)
+            for c in range(c_min, c_max + 1)
+            if (r, c) not in cell_set
+        )
+
+        for m_edges in matchings:
+            for u, v in m_edges:
+                ru, cu = cells[u]
+                rv, cv = cells[v]
+                if chip_of[u] != chip_of[v]:
+                    ax2.plot([cu, cv], [ru, rv], color="#d62828", ls="--", lw=1.45, alpha=0.78, zorder=2)
+                else:
+                    ax2.plot([cu, cv], [ru, rv], color="#8d99ae", ls="-", lw=1.55, alpha=0.55, zorder=1)
+
+        chip_cols = ["#1d3557", "#2a9d8f", "#e9c46a", "#f4a261", "#e76f51", "#7b2cbf"]
+        for w, (rw, cw) in enumerate(cells):
+            ch = chip_of[w]
+            col = chip_cols[ch % len(chip_cols)]
+            if w == qm:
+                ax2.scatter([cw], [rw], s=215, marker="*", color="#1d3557", edgecolors="gold", linewidths=1.2, zorder=6)
+                ax2.text(
+                    cw,
+                    rw - 0.36,
+                    f"M={w}",
+                    ha="center",
+                    va="center",
+                    fontsize=7.3,
+                    fontweight="bold",
+                    color="#1d3557",
+                    bbox=dict(boxstyle="round,pad=0.08", fc="white", ec="none", alpha=0.88),
+                    zorder=7,
+                )
+            elif w == qb:
+                ax2.scatter([cw], [rw], s=145, marker="D", color="#d62828", edgecolors="black", linewidths=1.0, zorder=6)
+                ax2.text(
+                    cw,
+                    rw + 0.37,
+                    f"B={w}",
+                    ha="center",
+                    va="center",
+                    fontsize=7.3,
+                    fontweight="bold",
+                    color="#9b2226",
+                    bbox=dict(boxstyle="round,pad=0.08", fc="white", ec="none", alpha=0.88),
+                    zorder=7,
+                )
+            else:
+                ax2.scatter([cw], [rw], s=145, color=col, edgecolors="#222222", linewidths=0.75, zorder=4)
+                txt_col = "#ffffff" if ch in (0, 1, 5) else "#111111"
+                ax2.text(cw, rw, str(w), ha="center", va="center", fontsize=6.1, color=txt_col, fontweight="bold", zorder=5)
+
+        if holes:
+            ax2.scatter(
+                [hc for _, hc in holes],
+                [hr for hr, _ in holes],
+                s=115,
+                marker="X",
+                color="#111111",
+                edgecolors="#d62828",
+                linewidths=1.0,
+                zorder=5,
+            )
+            for idx_h, (hr, hc) in enumerate(holes):
+                lbl_h = f"q{dropped[idx_h]}" if idx_h < len(dropped) else "drop"
+                ax2.text(
+                    hc,
+                    hr + 0.34,
+                    lbl_h,
+                    ha="center",
+                    va="center",
+                    fontsize=6.5,
+                    color="#222222",
+                    fontweight="bold",
+                    bbox=dict(boxstyle="round,pad=0.06", fc="white", ec="none", alpha=0.86),
+                    zorder=6,
+                )
+
+        handles_b = [
+            Line2D([0], [0], color="#8d99ae", lw=2.0, label="Intra-chip coupler"),
+            Line2D([0], [0], color="#d62828", lw=1.6, ls="--", label="Inter-chip Loom seam"),
+            Line2D([0], [0], marker="*", color="w", markerfacecolor="#1d3557", markeredgecolor="gold", ms=10, label=f"Measure M={qm}"),
+            Line2D([0], [0], marker="D", color="w", markerfacecolor="#d62828", markeredgecolor="black", ms=7, label=f"Butterfly B={qb} (d={gt['diameter']})"),
+            Line2D([0], [0], marker="X", color="w", markerfacecolor="#111111", markeredgecolor="#d62828", ms=7.5, label=f"Broken {dropped}"),
+        ]
+        n_chips_used = len(set(chip_of))
+        ax2.legend(
+            handles=handles_b,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.04),
+            ncol=2,
+            fontsize=6.9,
+            frameon=True,
+            framealpha=0.94,
+        )
+        ax2.set_xlim(c_min - 0.65, c_max + 0.65)
+        ax2.set_ylim(r_max + 0.65, r_min - 0.65)
+        ax2.set_aspect("equal")
+        ax2.axis("off")
+        ax2.set_title(f"B. ibm_phoenix nighthawk61 ({n_chips_used} Loom Tiles, Holes {dropped})")
+    else:
+        ax2.text(0.5, 0.5, "No nighthawk61_topology data", ha="center", va="center", transform=ax2.transAxes)
+        ax2.axis("off")
+
+    # Panel C: N=61, t=12 U(1) OTOC charge sweep across Ghost Loom / Mean / Cut / ACE vs exact sector tails
+    if otoc61:
+        nu_grid = np.linspace(0.0, 1.0, 200)
+        c4_th_curve = (1.0 - 2.0 * nu_grid) ** 4
+        ax3.axhline(0.0, color="#888888", lw=0.7, ls=":")
+        ax3.plot(nu_grid, c4_th_curve, color="#111111", lw=1.6, ls="--", label=r"Theorem A.2.3 $(1-2\nu)^4$")
+
+        by_e61: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for r in otoc61:
+            by_e61[str(r["engine"])].append(r)
+
+        specs_c = [
+            ("loom_cut", "Loom Cut (hops=0)", "#d62828", "o", ":", 1.6, 4.2),
+            ("loom_mean", "Loom Mean (hops=0)", "#f4a261", "s", "--", 1.8, 4.4),
+            ("loom_ghost", "Ghost Loom (hops=1)", "#2a9d8f", "^", "-", 2.1, 5.2),
+            ("ace_patches", "ACE Patches (anneal)", "#5a189a", "D", "-", 2.0, 4.6),
+        ]
+        summary_lines: List[str] = []
+        for ek, lbl, col, mk, ls, lw, ms in specs_c:
+            sub = sorted(by_e61.get(ek, []), key=lambda x: x["q"])
+            if not sub:
+                continue
+            nus = [float(r["nu"]) for r in sub]
+            vals = [float(r["val"]) for r in sub]
+            w_sim = max(int(r.get("widest_sim", 0)) for r in sub)
+            t_errs = [float(r["abs_err_tail"]) for r in sub if r.get("abs_err_tail") is not None]
+            t_mae = float(np.mean(t_errs)) if t_errs else float("nan")
+            lbl_full = f"{lbl} (w={w_sim}, tail MAE={t_mae:.3f})" if not math.isnan(t_mae) else lbl
+            ax3.plot(nus, vals, marker=mk, linestyle=ls, color=col, lw=lw, ms=ms, label=lbl_full, alpha=0.92)
+            if not math.isnan(t_mae):
+                extra_s = ""
+                if ek == "ace_patches":
+                    cx = float(np.mean([float(r.get("cut_load_x", 0.0)) for r in sub]))
+                    extra_s = f", x={cx:.2f}"
+                elif ek == "loom_ghost":
+                    gd = float(np.mean([float(r.get("mean_ghost_drift", 0.0)) for r in sub]))
+                    extra_s = f", drift={gd:.3f}"
+                summary_lines.append(f"{lbl.split(' (')[0]}: tail MAE={t_mae:.3f}{extra_s}")
+
+        sec_rows = sorted(by_e61.get("sector_exact", []), key=lambda x: x["q"])
+        if sec_rows:
+            ax3.scatter(
+                [float(r["nu"]) for r in sec_rows],
+                [float(r["val"]) for r in sec_rows],
+                s=115,
+                marker="*",
+                color="#1d3557",
+                edgecolors="gold",
+                linewidths=1.0,
+                zorder=6,
+                label=f"Exact U(1) sector tails ({len(sec_rows)} pts)",
+            )
+
+        if summary_lines:
+            ax3.text(
+                0.50,
+                0.68,
+                "\n".join(summary_lines),
+                transform=ax3.transAxes,
+                ha="center",
+                va="center",
+                fontsize=7.1,
+                bbox=dict(boxstyle="round,pad=0.35", fc="#f8f9fa", ec="#457b9d", lw=0.9, alpha=0.95),
+            )
+
+        n_c = int(otoc61[0]["N"])
+        t_c = int(otoc61[0]["t"])
+        ax3.set_xlim(-0.03, 1.03)
+        ax3.set_ylim(-0.65, 1.08)
+        ax3.set_title(f"C. nighthawk61 U(1) OTOC Sweep (N={n_c}, t={t_c})")
+        ax3.set_xlabel(r"Filling fraction $\nu = q/N$")
+        ax3.set_ylabel(r"OTOC $\mathcal{C}^{(4)}(t=12)$")
+        ax3.legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.15),
+            ncol=2,
+            fontsize=6.9,
+            frameon=True,
+            framealpha=0.94,
+        )
+        ax3.grid(alpha=0.25)
+    else:
+        ax3.text(0.5, 0.5, "No nighthawk61_otoc data", ha="center", va="center", transform=ax3.transAxes)
+        ax3.axis("off")
+
+    fig.suptitle(
+        r"IBM Nighthawk Seam Decomposition: ACE Patches, 1-Bond QrackBridge & Ghost Loom ($U(1)$ OTOC)",
+        fontsize=13.2,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.tight_layout(rect=[0.0, 0.14, 1.0, 0.94])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
 def render_summary(sections: Dict[str, List[Dict[str, Any]]], out_path: Path) -> None:
     """Render 4-panel executive summary figure matching algorithms/qecho/u1_otoc_trapped_ion_summary.png."""
     fig, axes = plt.subplots(2, 2, figsize=(14.2, 9.8), dpi=180)
@@ -1068,6 +1354,35 @@ def write_summary_csv(sections: Dict[str, List[Dict[str, Any]]], csv_path: Path)
         rows.append(["engine_compare", r["topology"], r["N"], r["t"], r["q"], r["engine"], "abs_err", f"{r['abs_err']:.6e}", f"sec={r['seconds']}"])
     for r in sorted(sections.get("decomp_mitigate") or sections.get("mitigate_scan") or [], key=lambda x: x["q"]):
         rows.append(["mitigate", "rrg", r["N"], r["t"], r["q"], "qrack", "mitigated", f"{r['mitigated']:.6f}", f"raw={r['ps_raw']:.6f}"])
+    for r in sorted(sections.get("nighthawk_seam_engines", []), key=lambda x: (str(x["engine"]), int(x["q"]))):
+        rows.append(
+            [
+                "nighthawk_seam_engines",
+                r.get("topology", "nighthawk_dual"),
+                r["N"],
+                r["t"],
+                r["q"],
+                r["engine"],
+                "abs_err",
+                f"{r['abs_err']:.6e}",
+                f"val={r['val']:.6f};sec={r['seconds']};bonds={r.get('peak_bonds', 0)};x={r.get('cut_load_x', 0.0):.3f}",
+            ]
+        )
+    for r in sorted(sections.get("nighthawk61_otoc", []), key=lambda x: (str(x["engine"]), int(x["q"]))):
+        te = "" if r.get("abs_err_tail") is None else f"{r['abs_err_tail']:.6e}"
+        rows.append(
+            [
+                "nighthawk61_otoc",
+                "nighthawk61",
+                r["N"],
+                r["t"],
+                r["q"],
+                r["engine"],
+                "C4",
+                f"{r['val']:.8f}",
+                f"c4_inf={r.get('c4_inf', 0.0):.6f};tail_err={te};widest={r.get('widest_sim', 0)}",
+            ]
+        )
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
         csv.writer(fh).writerows(rows)
     print(f"Wrote {len(rows) - 1} summary CSV rows to {csv_path}")
@@ -1075,7 +1390,7 @@ def write_summary_csv(sections: Dict[str, List[Dict[str, Any]]], csv_path: Path)
 
 def _parse_fig_ids(spec: str) -> List[int]:
     if spec.strip().lower() == "all":
-        return [1, 2, 3, 4, 5, 6]
+        return [1, 2, 3, 4, 5, 6, 7]
     out = set()
     for part in spec.split(","):
         part = part.strip()
@@ -1113,6 +1428,7 @@ def render_all(
             4: ("04_pyqrack_engine_feasibility_scaling.png", render_fig04_engines),
             5: ("05_z4_coherence_and_helios_mitigation.png", render_fig05_mitigation),
             6: ("06_trapped_ion_rrg_and_lightcone.png", render_fig06_topology_lightcone),
+            7: ("07_nighthawk_patches_bridge_ghost_loom.png", render_fig07_nighthawk_loom),
         }
         for fid in fig_ids:
             if fid not in dispatch:
@@ -1132,7 +1448,7 @@ def render_all(
 
 
 def run_selftest() -> None:
-    """Verify JSONL loading, raw CLI stdout log parsing, and all 6 + summary renderers."""
+    """Verify JSONL loading, raw CLI stdout log parsing, and all 7 + summary renderers."""
     sample_stdout = """
     q      nu     C2_inf     C4_inf    C4_diag     C4_off  log10_Dq
     0  0.0000   1.000000   1.000000   1.000000   0.000000      0.00
@@ -1176,8 +1492,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Plot trapped-ion U(1) OTOC outputs from JSONL, CSV, or CLI logs.")
     p.add_argument("--in", dest="inp", type=str, nargs="+", default=[str(HERE / "data" / "u1_otoc_benchmark.jsonl")])
     p.add_argument("--out", type=str, default=str(HERE / "u1_otoc_trapped_ion_summary.png"))
-    p.add_argument("--save", type=str, default=None, help="Directory to write standalone figures 01..06")
-    p.add_argument("--figs", type=str, default="all", help="Figure list/range (e.g. 'all', '1,3,5', '1-6')")
+    p.add_argument("--save", type=str, default=None, help="Directory to write standalone figures 01..07")
+    p.add_argument("--figs", type=str, default="all", help="Figure list/range (e.g. 'all', '1,3,5', '1-7')")
     p.add_argument("--csv", type=str, default=None, help="Optional summary metrics CSV output path")
     p.add_argument("--selftest", action="store_true", help="Run standalone graph suite selftest")
     args = p.parse_args()

@@ -261,6 +261,7 @@ class TestU1OtocGraphs(unittest.TestCase):
             HERE / "plots" / "04_pyqrack_engine_feasibility_scaling.png",
             HERE / "plots" / "05_z4_coherence_and_helios_mitigation.png",
             HERE / "plots" / "06_trapped_ion_rrg_and_lightcone.png",
+            HERE / "plots" / "07_nighthawk_patches_bridge_ghost_loom.png",
         ]
         for png in expected_pngs:
             _assert_valid_png(self, png, min_bytes=30_000, min_w=1500, min_h=750)
@@ -273,6 +274,111 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertTrue(
             {"category", "topology", "N", "t", "q", "engine", "metric", "value"}.issubset(rows[0].keys())
         )
+        cats = {r["category"] for r in rows}
+        self.assertIn("nighthawk_seam_engines", cats)
+        self.assertIn("nighthawk61_otoc", cats)
+
+    def test_nighthawk_ace_bridge_and_ghost_loom_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            runs = [
+                (
+                    td_p / "nd_loom.jsonl",
+                    [
+                        "--topology", "nighthawk_dual",
+                        "--qubits", "8",
+                        "--depth", "4",
+                        "--l-couplers", "2",
+                        "--otoc-dist", "2",
+                        "--charges", "0", "1", "4", "7",
+                        "--engine", "loom",
+                        "--loom", "ghost",
+                        "--loom-chips", "2",
+                        "--ghost-hops", "1",
+                    ],
+                ),
+                (
+                    td_p / "nd_ace.jsonl",
+                    [
+                        "--topology", "nighthawk_dual",
+                        "--qubits", "8",
+                        "--depth", "4",
+                        "--l-couplers", "2",
+                        "--otoc-dist", "2",
+                        "--charges", "0", "1", "4", "7",
+                        "--engine", "ace",
+                        "--ace-max-width", "6",
+                        "--ace-layout", "anneal",
+                    ],
+                ),
+                (
+                    td_p / "nd_bridge.jsonl",
+                    [
+                        "--topology", "nighthawk_dual",
+                        "--qubits", "8",
+                        "--depth", "4",
+                        "--l-couplers", "2",
+                        "--otoc-dist", "2",
+                        "--charges", "0", "1", "4", "7",
+                        "--engine", "bridge",
+                        "--bonds", "2",
+                        "--bridge-rzz", "cp1",
+                        "--bridge-order", "bfs",
+                    ],
+                ),
+                (
+                    td_p / "nh61_sec.jsonl",
+                    [
+                        "--topology", "nighthawk61",
+                        "--qubits", "61",
+                        "--depth", "6",
+                        "--otoc-dist", "3",
+                        "--charges", "0", "1", "60",
+                        "--engine", "sector",
+                    ],
+                ),
+            ]
+            stdouts: List[str] = []
+            json_paths: List[Path] = []
+            for out_p, extra_args in runs:
+                proc = subprocess.run(
+                    [sys.executable, str(QRACK_SCRIPT), "run", *extra_args, "--out", str(out_p)],
+                    cwd=str(REPO_ROOT),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                stdouts.append(proc.stdout)
+                json_paths.append(out_p)
+
+            parsed = ug.parse_cli_stdout_log("\n".join(stdouts))
+            json_secs = ug.load_inputs(json_paths)
+            self.assertEqual(len(parsed["run_scan"]), 15)
+            self.assertEqual(len(json_secs["run_scan"]), 15)
+
+            json_by_key = {(r["topology"], r["engine"], int(r["q"])): r for r in json_secs["run_scan"]}
+            topos_seen = set()
+            engines_seen = set()
+            for row in parsed["run_scan"]:
+                topos_seen.add(row["topology"])
+                engines_seen.add(row["engine"])
+                ref = json_by_key[(row["topology"], row["engine"], int(row["q"]))]
+                self.assertAlmostEqual(row["val"], ref["val"], delta=1e-4)
+
+            self.assertEqual(topos_seen, {"nighthawk_dual", "nighthawk61"})
+            self.assertEqual(engines_seen, {"loom", "ace", "bridge", "sector"})
+
+            bench_p = HERE / "data" / "u1_otoc_benchmark.jsonl"
+            if bench_p.exists():
+                gen = ug.render_all(
+                    [bench_p],
+                    out_summary=None,
+                    save_dir=td_p / "plots",
+                    figs="7",
+                    csv_out=td_p / "nh.csv",
+                )
+                self.assertIn("fig07", gen)
+                _assert_valid_png(self, gen["fig07"])
 
     def test_graph_selftest_cli(self) -> None:
         proc = subprocess.run(

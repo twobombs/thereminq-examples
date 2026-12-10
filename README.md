@@ -36,7 +36,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`positron`](./algorithms/positron/) | Qubit/antiqubit phase estimation via unitary inversion |
 | [`qaoa`](./algorithms/qaoa/) | ADAPT-QAOA for Max-Cut |
 | [`qec`](./algorithms/qec/) | Repetition-code QEC with Mitiq error mitigation (wrapper) |
-| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators and Loschmidt echoes: TFIM (`pyqrackising`) and trapped-ion $U(1)$ charge-conserving random-regular circuits [[12]](#ref-12) across PyQrack (`QrackSimulator`, `QBDD`, `SDRP`, `QrackBridge`, sparse `U(1)` sector solver), verified against the Zenodo `N=34` / `N=64` Helios OpenQASM 2 dataset |
+| [`qecho`](./algorithms/qecho/) | Out-of-Time-Order Correlators and Loschmidt echoes: TFIM (`pyqrackising`), trapped-ion $U(1)$ charge-conserving random-regular circuits [[12]](#ref-12), and 61q/78q `ibm_phoenix` & dual-chip Nighthawk topologies [[11]](#ref-11) across PyQrack (`QrackSimulator`, `QBDD`, `SDRP`, `QrackAceBackend` patches, 1-bond CP `QrackBridge`, multi-chip `Ghost Loom`, and sparse `U(1)` sector solver), verified against the Zenodo `N=34` / `N=64` Helios OpenQASM 2 dataset |
 | [`qft`](./algorithms/qft/) | Semiclassical QFT: single-control-qubit Shor order finding and the QFT condensate |
 | [`qhrf`](./algorithms/qhrf/) | Exploratory reproductions of third-party QHRF coherence claims |
 | [`qllm-audit`](./algorithms/qllm-audit/) | Cryptographic backdoors in LLM weights: Shor-style RSA audit, statistical forensics, input firewall |
