@@ -80,6 +80,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`cloverleaf-fences/concept/`](./architecture/cloverleaf-fences/concept/) | 72- and 108-qubit multi-node entanglement-forging prototypes |
 | [`cloverleaf-fences/lhv-ace-xyz/`](./architecture/cloverleaf-fences/lhv-ace-xyz/) | SU(2)/XYZ ground-state estimation with local-hidden-variable kicks and ACE, by topology: `NN1D`, `NN2D`, `NN3D` (27 qubits), `NN25D` (4x4x4 branes, up to 4096 qubits), `FC3D`, `FC-concepts` (HOG/XEB, hadrons), and `NN4K` (K4 hyperoctagon embeddings via CP-SAT, belief-propagation loop mitigation) |
 | [`cloverleaf-fences/syk-rcs/`](./architecture/cloverleaf-fences/syk-rcs/) | SYK / RCS concepts on 27x27 (729-qubit) cloverfields, NN and FC variants (concept stage) |
+| [`ghostloom/`](./architecture/ghostloom/) | Ghost Loom architecture suite unifying the Original Replica Ghost Loom (`devices/announced/nighthawk-r3/`) and Gauge-Fixed Mean-Field Ghost Loom (`algorithms/lr-qaoa-fc/`), with bundled technical report PDFs, 5 runnable examples, Colab notebook, and ACE / `QrackBridge` collaboration guides |
 | [`sk-qd-early-cloverfield/`](./architecture/sk-qd-early-cloverfield/) | SKQD Krylov-subspace ground-state refinement for TFIM: ZeroMQ orchestrator/worker pipeline (`Braided-PyQrackIsing.PY`), 27x27 multi-cloverfield runner and dashboard |
 
 ---
