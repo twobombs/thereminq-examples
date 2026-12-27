@@ -14,7 +14,7 @@ docker run --gpus all --device=/dev/dri:/dev/dri -d twobombs/thereminq-tensors:j
 
 | Path | Domain | Detailed documentation |
 | :--- | :--- | :--- |
-| [`algorithms/`](./algorithms/) | Quantum algorithm prototypes, verification pipelines and classical simulation methods (21 modules) | [`algorithms/README.md`](./algorithms/README.md) |
+| [`algorithms/`](./algorithms/) | Quantum algorithm prototypes, verification pipelines and classical simulation methods (23 modules) | [`algorithms/README.md`](./algorithms/README.md) |
 | [`applications/`](./applications/) | Domain applications and benchmarks: factoring, HPC, Ising models, peaked circuits, holographic tensors | per-subdirectory READMEs |
 | [`architecture/`](./architecture/) | Distributed patch architectures: Cloverleaf/Cloverfield ACE engines and SKQD pipelines | per-subdirectory READMEs |
 | [`devices/`](./devices/) | Exact-reference studies of published hardware experiments (IBM Nighthawk, Google Sycamore, Willow) | per-subdirectory READMEs |
@@ -33,6 +33,8 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`aqft`](./algorithms/aqft/) | Block-wise Approximate Quantum Fourier Transform (AQFT) on PyQrack v2.33.0+ ACE (`QrackAceBackend`), multi-tile `Ghost Loom` (`AQFTGhostLoomEngine`), and `QrackBridge` (`AQFTBridgeEngine`), exact `QrackSimulator` & `QStabilizerHybrid` export, Choi-state $|\tilde{F}_{5,2}\rangle$ syndrome prototype, and RAM/VRAM auto-scaled 10-cell Colab/Jupyter benchmark |
 | [`er-epr`](./algorithms/er-epr/) | Traversable wormhole teleportation (ER=EPR) with a thermofield-double state and Ising scrambling in PyQrack |
 | [`hhl`](./algorithms/hhl/) | Harrow–Hassidim–Lloyd linear system solver via `qiskit_algorithms` |
+| [`lr-qaoa`](./algorithms/lr-qaoa/) | Linear Ramp QAOA cross-platform QPU benchmark (5Q–156Q across 1D-Chain, Native Layout Heavy-Hex/Square, and Fully Connected) on native PyQrack (`QrackSimulator`, `QrackAceBackend`, exact light-cone) and `PyQrackIsing` classical reference |
+| [`lr-qaoa-fc`](./algorithms/lr-qaoa-fc/) | ThereminQ Modular FC research track (separated from `lr-qaoa/`): gauge-fixed Mean-Field Ghost Loom & Heavy-Edge `QrackBridge` on dense 15Q–93Q $K_N$ LR-QAOA (40 GiB A100 verified: `56Q 2x28Q p=5` `r=0.8982` / `3.4x H2-1` `r_eff_qpu`; `93Q 30-30-30-2Q QPager p=5` `r=0.8999` / `5.0x Helios-1` `r_eff_qpu`) |
 | [`noisy-shors`](./algorithms/noisy-shors/) | Shor factoring at small and large register widths with an explicit permutation oracle |
 | [`positron`](./algorithms/positron/) | Qubit/antiqubit phase estimation via unitary inversion |
 | [`qaoa`](./algorithms/qaoa/) | ADAPT-QAOA for Max-Cut |
@@ -41,6 +43,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 | [`qft`](./algorithms/qft/) | Semiclassical QFT: single-control-qubit Shor order finding and the QFT condensate |
 | [`qhrf`](./algorithms/qhrf/) | Exploratory reproductions of third-party QHRF coherence claims |
 | [`qllm-audit`](./algorithms/qllm-audit/) | Cryptographic backdoors in LLM weights: Shor-style RSA audit, statistical forensics, input firewall |
+| [`qos`](./algorithms/qos/) | Quantum Oracle Sketching on PyQrack (`QrackSimulator`, `QrackBridge`, Ghost Loom): streaming classical data into coherent queries, Bernstein–Vazirani, Forrelation, and QSVT LS-SVM/PCA |
 | [`qvml`](./algorithms/qvml/) | Quantum Volume tensor-network contraction with path finding as TSP via `pyqrackising`; QrackNeuron hybrid layer |
 | [`qwscatter`](./algorithms/qwscatter/) | 1D and 2D coined quantum walk scattering (Qiskit Aer, multi-GPU PyQrack) |
 | [`rcs`](./algorithms/rcs/) | Nearest-neighbor RCS benchmarks of `QrackAceBackend` versus bulk-to-boundary ratio (`nn_qab.py`, widths 10 to 36) |
