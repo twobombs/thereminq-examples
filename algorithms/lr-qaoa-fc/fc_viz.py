@@ -222,8 +222,9 @@ def plot_fig_m2_fc_width_ceiling(
     ising_rows: Sequence[Mapping[str, Any]] | None = None,
     qpu_baselines: Mapping[str, Mapping[str, Any]] | None = None,
     out_path: Path | str = "outputs/fig_m2_fc_width_ceiling.png",
+    target_p: int | None = 3,
 ) -> Path:
-    """Fig M2: 15Q-93Q FC Width Ceiling (log-scale r_eff vs. N_q)."""
+    """Fig M2: 15Q-93Q FC Width Ceiling (log-scale r_eff vs. N_q, matched depth)."""
     rows = deduplicate_fc_rows(fc_rows)
     fig, ax = plt.subplots(figsize=(10.2, 5.6))
     _apply_dark_style(fig, [ax])
@@ -235,12 +236,15 @@ def plot_fig_m2_fc_width_ceiling(
         color: str,
         marker: str,
         linestyle: str = "-",
+        enforce_p: bool = True,
     ) -> None:
         best: dict[int, float] = {}
         for r in data:
             if r.get("status") not in (None, "ok"):
                 continue
             if float(r.get("gamma_sign", 1.0)) < 0:
+                continue
+            if enforce_p and target_p is not None and r.get("p") is not None and int(r["p"]) != int(target_p):
                 continue
             if not pred(r):
                 continue
@@ -261,6 +265,7 @@ def plot_fig_m2_fc_width_ceiling(
         "Mode 1: Ghost Loom (fwd)",
         COLORS["mode1"],
         "o",
+        enforce_p=True,
     )
     _best_by_nq(
         rows,
@@ -268,6 +273,7 @@ def plot_fig_m2_fc_width_ceiling(
         "Mode 2: Ghost Loom (sc)",
         COLORS["mode2"],
         "s",
+        enforce_p=True,
     )
     _best_by_nq(
         rows,
@@ -275,6 +281,7 @@ def plot_fig_m2_fc_width_ceiling(
         "Mode 3: Bridge + Loom",
         COLORS["bridge"],
         "^",
+        enforce_p=True,
     )
 
     if native_ace_rows:
@@ -285,6 +292,7 @@ def plot_fig_m2_fc_width_ceiling(
             COLORS["ace"],
             "P",
             linestyle="--",
+            enforce_p=True,
         )
     if ising_rows:
         _best_by_nq(
@@ -294,6 +302,7 @@ def plot_fig_m2_fc_width_ceiling(
             COLORS["ising"],
             "D",
             linestyle=":",
+            enforce_p=False,
         )
 
     # Quantinuum H2-1 and Helios-1 reference points.
@@ -315,7 +324,8 @@ def plot_fig_m2_fc_width_ceiling(
     ax.set_ylim(1e-3, 1.3)
     ax.set_xlabel("Problem Width N_q (qubits)")
     ax.set_ylabel("Effective Approximation Ratio r_eff (log scale)")
-    ax.set_title("Fig M2: FC Width Ceiling (15Q-93Q) -- Modular Ghost Loom vs. Native ACE & QPU")
+    title_tag = f"15Q-93Q, p={int(target_p)}" if target_p is not None else "15Q-93Q"
+    ax.set_title(f"Fig M2: FC Width Ceiling ({title_tag}) -- Modular Ghost Loom vs. Native ACE & QPU")
     ax.legend(loc="lower left", fontsize=8.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
     fig.tight_layout()
     return _save_fig(fig, out_path)
@@ -325,7 +335,7 @@ def plot_fig_m3_patch_scaling_frontier(
     fc_rows: Sequence[Mapping[str, Any]],
     out_path: Path | str = "outputs/fig_m3_patch_scaling_frontier.png",
 ) -> Path:
-    """Fig M3: 56Q & 93Q Patch-Scaling Frontier against H2-1 and Helios-1."""
+    """Fig M3: 56Q & 93Q Patch-Scaling Frontier against H2-1 and Helios-1 (r_factorized)."""
     rows = [
         r for r in deduplicate_fc_rows(fc_rows)
         if r.get("status") in (None, "ok") and float(r.get("gamma_sign", 1.0)) > 0
@@ -351,7 +361,7 @@ def plot_fig_m3_patch_scaling_frontier(
                     continue
                 k_p = int(r.get("n_patches", 0))
                 patch_qb = max(r.get("patch_sizes", [0])) if r.get("patch_sizes") else max(1, (target_nq - 1) // max(1, k_p))
-                val = r.get("r_shots") if r.get("r_shots") is not None else r.get("r_factorized")
+                val = r.get("r_factorized") if r.get("r_factorized") is not None else r.get("r_shots")
                 if val is None:
                     continue
                 if patch_qb not in pts or float(val) > pts[patch_qb]:
@@ -364,10 +374,10 @@ def plot_fig_m3_patch_scaling_frontier(
         ax.axhline(qpu_r, color=qpu_col, linestyle="--", linewidth=1.5, label=f"{qpu_name} r={qpu_r:.4f} (r_eff={qpu_reff:.4f})")
         ax.set_title(f"{target_nq}Q FC Patch-Scaling Frontier")
         ax.set_xlabel("Max Patch Width (qubits)")
-        ax.set_ylabel("Approximation Ratio r")
+        ax.set_ylabel("Approximation Ratio r_factorized")
         ax.legend(loc="lower right", fontsize=8.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
-    fig.suptitle("Fig M3: 56Q & 93Q FC Patch-Scaling Frontier (r vs. Exact Patch Width)", color=TEXT_COLOR, fontsize=12)
+    fig.suptitle("Fig M3: 56Q & 93Q FC Patch-Scaling Frontier (r_factorized vs. Exact Patch Width)", color=TEXT_COLOR, fontsize=12)
     fig.tight_layout()
     return _save_fig(fig, out_path)
 
@@ -378,6 +388,7 @@ def build_all_fc_figures(
     native_ace_rows: Sequence[Mapping[str, Any]] | None = None,
     ising_rows: Sequence[Mapping[str, Any]] | None = None,
     out_dir: Path | str = "outputs",
+    target_p: int | None = 3,
 ) -> dict[str, Path]:
     """Generate all available ThereminQ Modular FC figures into ``out_dir``."""
     dest = Path(out_dir)
@@ -389,6 +400,7 @@ def build_all_fc_figures(
         outputs["fig_m2"] = plot_fig_m2_fc_width_ceiling(
             fc_rows, native_ace_rows=native_ace_rows, ising_rows=ising_rows,
             out_path=dest / "fig_m2_fc_width_ceiling.png",
+            target_p=target_p,
         )
         outputs["fig_m3"] = plot_fig_m3_patch_scaling_frontier(
             fc_rows, out_path=dest / "fig_m3_patch_scaling_frontier.png",
