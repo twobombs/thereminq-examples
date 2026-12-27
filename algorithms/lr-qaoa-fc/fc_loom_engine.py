@@ -152,16 +152,37 @@ def apply_rzz(sim: Any, u: int, v: int, theta: float, pauli_z: Any) -> None:
 
 def exact_zz_expectation(sim: Any, u: int, v: int) -> float:
     """Return exact two-qubit correlator <Z_u Z_v> without shot noise."""
-    pq = _import_pyqrack()
-    if hasattr(sim, "pauli_expectation"):
-        val = float(sim.pauli_expectation([int(u), int(v)], [pq.Pauli.PauliZ, pq.Pauli.PauliZ]))
+    iu, iv = int(u), int(v)
+    if hasattr(sim, "prob_perm"):
+        p00 = float(sim.prob_perm([iu, iv], [False, False]))
+        p11 = float(sim.prob_perm([iu, iv], [True, True]))
+        val = 2.0 * (p00 + p11) - 1.0
         if not math.isnan(val):
             return val
-    p00 = float(sim.prob_perm([int(u), int(v)], [False, False]))
-    p01 = float(sim.prob_perm([int(u), int(v)], [False, True]))
-    p10 = float(sim.prob_perm([int(u), int(v)], [True, False]))
-    p11 = float(sim.prob_perm([int(u), int(v)], [True, True]))
+    pq = _import_pyqrack()
+    if hasattr(sim, "pauli_expectation"):
+        val = float(sim.pauli_expectation([iu, iv], [pq.Pauli.PauliZ, pq.Pauli.PauliZ]))
+        if not math.isnan(val):
+            return val
+    p00 = float(sim.prob_perm([iu, iv], [False, False]))
+    p01 = float(sim.prob_perm([iu, iv], [False, True]))
+    p10 = float(sim.prob_perm([iu, iv], [True, False]))
+    p11 = float(sim.prob_perm([iu, iv], [True, True]))
     return (p00 + p11) - (p01 + p10)
+
+
+def exact_zz_expectation_from_p1(
+    sim: Any,
+    u: int,
+    v: int,
+    p1_u: float,
+    p1_v: float,
+) -> float:
+    """Return exact <Z_u Z_v> via 1 PermutationProb call + known p1(u), p1(v)."""
+    if hasattr(sim, "prob_perm"):
+        p11 = float(sim.prob_perm([int(u), int(v)], [True, True]))
+        return 1.0 - 2.0 * float(p1_u) - 2.0 * float(p1_v) + 4.0 * p11
+    return exact_zz_expectation(sim, u, v)
 
 
 def read_patch_magnetizations(sim: Any, n_patch: int) -> np.ndarray:
@@ -297,12 +318,23 @@ def evaluate_shots_metrics(
     }
 
 
+def _max_flat_qb(is_opencl: bool) -> int:
+    """Return max unpaged patch width respecting QRACK_MAX_ALLOC_QB on GPU."""
+    if not is_opencl:
+        return 26
+    try:
+        return max(26, int(os.environ.get("QRACK_MAX_ALLOC_QB", "26")))
+    except ValueError:
+        return 26
+
+
 def _allocate_flat_patch_sims(partition: FCPartition, is_opencl: bool) -> list[Any]:
-    """Allocate one flat QEngine simulator per patch (paged only past 26 qubits)."""
+    """Allocate one flat QEngine simulator per patch (paged only past max flat width)."""
+    flat_cap = _max_flat_qb(is_opencl)
     out: list[Any] = []
     for pid in range(partition.n_patches):
         n_q = len(partition.patches[pid])
-        large = n_q > 26
+        large = n_q > flat_cap
         out.append(
             make_patch_simulator(
                 qubit_count=n_q,
@@ -329,13 +361,14 @@ def _execute_patch_trajectory(
     compute_zz: bool,
     record_shots: bool,
     sims: list[Any] | None = None,
+    need_midpoint: bool = True,
 ) -> dict[str, Any]:
     """Run all K patches in lockstep inside one process.
 
     When ``preset_m`` is ``None``, executes Mode 1 (forward layer-synchronous):
-    before layer ``k``, reads ``m_j^(k)`` non-destructively from live patches.
-    When ``preset_m`` has shape ``(p, N)``, uses ``preset_m[k]`` to drive layer ``k``
-    fields while recording the newly generated ``m_tilde[k]`` before layer ``k``.
+    before layer ``k``, uses ``m_j^(k)`` from the previous post-layer read (exact
+    ``0`` at ``k=0`` on ``|+>^n``). When ``preset_m`` has shape ``(p, N)``, uses
+    ``preset_m[k]`` to drive layer ``k`` fields while recording ``m_tilde[k]``.
     """
     pq = _import_pyqrack()
     pauli_x = pq.Pauli.PauliX
@@ -373,16 +406,12 @@ def _execute_patch_trajectory(
     n_rzz = 0
     n_rz = 0
 
-    for k in range(p):
-        # Measure live single-qubit magnetizations before layer k (non-destructive).
-        m_live = np.zeros(nq, dtype=np.float64)
-        for pid, sim in enumerate(sims):
-            m_loc = read_patch_magnetizations(sim, len(partition.patches[pid]))
-            for loc, global_node in enumerate(partition.patches[pid]):
-                m_live[global_node] = m_loc[loc]
-        m_live[partition.anchor] = 1.0
-        m_recorded[k] = m_live
+    # Exact for |+>^n prior to layer 0 (saves a full-statevector prob() sweep).
+    m_live = np.zeros(nq, dtype=np.float64)
+    m_live[partition.anchor] = 1.0
 
+    for k in range(p):
+        m_recorded[k] = m_live
         m_drive = m_live if preset_m is None else preset_m[k]
         h_vec = compute_effective_fields(partition, m_drive, lambda_loom=lambda_loom)
 
@@ -409,28 +438,31 @@ def _execute_patch_trajectory(
             for loc in range(len(members)):
                 sim.r(pauli_x, b_angle, loc)
 
-        # Measure post-layer magnetizations for time-centered midpoint field (Mode 2).
-        m_post = np.zeros(nq, dtype=np.float64)
-        for pid, sim in enumerate(sims):
-            m_loc_post = read_patch_magnetizations(sim, len(partition.patches[pid]))
-            for loc, global_node in enumerate(partition.patches[pid]):
-                m_post[global_node] = m_loc_post[loc]
-        m_post[partition.anchor] = 1.0
-        m_midpoint[k] = 0.5 * (m_live + m_post)
+        read_post = (
+            (k == p - 1)
+            or need_midpoint
+            or (preset_m is None and abs(lambda_loom) > 1e-15)
+        )
+        if read_post:
+            m_post = np.zeros(nq, dtype=np.float64)
+            for pid, sim in enumerate(sims):
+                m_loc_post = read_patch_magnetizations(sim, len(partition.patches[pid]))
+                for loc, global_node in enumerate(partition.patches[pid]):
+                    m_post[global_node] = m_loc_post[loc]
+            m_post[partition.anchor] = 1.0
+            if need_midpoint:
+                m_midpoint[k] = 0.5 * (m_live + m_post)
+            m_live = m_post
 
-    # Final post-layer-(p-1) magnetizations.
-    m_final = np.zeros(nq, dtype=np.float64)
-    for pid, sim in enumerate(sims):
-        m_loc = read_patch_magnetizations(sim, len(partition.patches[pid]))
-        for loc, global_node in enumerate(partition.patches[pid]):
-            m_final[global_node] = m_loc[loc]
-    m_final[partition.anchor] = 1.0
+    # Reuse the last post-layer read directly as m_final (saves a full prob() sweep).
+    m_final = m_live
 
     intra_zz_sum = 0.0
     if compute_zz:
         for pid, sim in enumerate(sims):
+            p1_loc = [0.5 * (1.0 - float(m_final[gn])) for gn in partition.patches[pid]]
             for u_loc, v_loc, w in local_intra[pid]:
-                zz = exact_zz_expectation(sim, u_loc, v_loc)
+                zz = exact_zz_expectation_from_p1(sim, u_loc, v_loc, p1_loc[u_loc], p1_loc[v_loc])
                 intra_zz_sum += w * zz
 
     bits = None
@@ -478,10 +510,11 @@ def run_monolithic_exact(
     sp = float(gamma_sign)
 
     t0 = time.perf_counter()
-    large = nq > 26
+    use_gpu = _resolve_is_opencl(is_opencl)
+    large = nq > _max_flat_qb(use_gpu)
     sim = make_patch_simulator(
         qubit_count=nq,
-        is_opencl=is_opencl,
+        is_opencl=use_gpu,
         is_schmidt_decompose=False,
         is_stabilizer_hybrid=False,
         is_tensor_network=False,
@@ -502,10 +535,11 @@ def run_monolithic_exact(
         for q in range(nq):
             sim.r(pauli_x, b_angle, q)
 
+    p1 = [float(sim.prob(q)) for q in range(nq)]
     exp_cut = 0.0
     zz_map: dict[tuple[int, int], float] = {}
     for u, v, w in edges_w:
-        zz = exact_zz_expectation(sim, u, v)
+        zz = exact_zz_expectation_from_p1(sim, u, v, p1[u], p1[v])
         if return_zz:
             zz_map[canonical_edge(u, v)] = float(zz)
         exp_cut += w * 0.5 * (1.0 - zz)
@@ -572,6 +606,7 @@ def run_fc_loom_fwd(
         shots=int(shots),
         compute_zz=True,
         record_shots=(shots > 0),
+        need_midpoint=False,
     )
 
     exp_cut_fac, r_fac = evaluate_factorized_energy(
@@ -728,6 +763,7 @@ def run_fc_loom_sc(
             compute_zz=True,
             record_shots=(shots > 0),
             sims=sims,
+            need_midpoint=False,
         )
     finally:
         sims.clear()

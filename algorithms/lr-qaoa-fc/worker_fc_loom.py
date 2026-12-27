@@ -310,8 +310,9 @@ def _multi_patch_worker(
         # Lazy import strictly AFTER pre-import env configuration.
         import pyqrack  # noqa: PLC0415
         from fc_loom_engine import (  # noqa: PLC0415
+            _max_flat_qb,
             apply_rzz,
-            exact_zz_expectation,
+            exact_zz_expectation_from_p1,
             make_patch_simulator,
             read_patch_magnetizations,
             sample_patch_shots,
@@ -327,7 +328,7 @@ def _multi_patch_worker(
 
         shm = shared_memory.SharedMemory(name=shm_name)
         m_shared = np.ndarray((nq,), dtype=np.float64, buffer=shm.buf)
-        large_patch = n_loc > 26
+        large_patch = n_loc > _max_flat_qb(is_opencl)
         sim = make_patch_simulator(
             qubit_count=n_loc,
             is_opencl=is_opencl,
@@ -357,10 +358,11 @@ def _multi_patch_worker(
             layer_h_stats: list[float] = []
             n_rzz = 0
             n_rz = 0
+            # Exact for |+>^n prior to layer 0 (saves a full prob() sweep).
+            m_loc = np.zeros(n_loc, dtype=np.float64)
 
             for k in range(p):
-                # 1. Read local m_j^(k) and write to POSIX shared memory.
-                m_loc = read_patch_magnetizations(sim, n_loc)
+                # 1. Write local m_j^(k) (reused from previous post-layer read) to POSIX shm.
                 m_rec_loc[k] = m_loc
                 for loc, gn in enumerate(patch_nodes):
                     m_shared[gn] = m_loc[loc]
@@ -396,19 +398,20 @@ def _multi_patch_worker(
                 for loc in range(n_loc):
                     sim.r(pauli_x, b_angle, loc)
 
-                # Post-layer magnetization for time-centered midpoint field (Mode 2).
+                # Single post-layer magnetization read (reused as next layer's m_loc and final m_fin_loc).
                 m_post_loc = read_patch_magnetizations(sim, n_loc)
                 m_mid_loc[k] = 0.5 * (m_loc + m_post_loc)
+                m_loc = m_post_loc
 
                 layer_m_stats.append(float(np.mean(np.abs(m_drive[active_nodes]))))
                 layer_h_stats.append(max_h_loc)
 
-            # Final post-layer-(p-1) magnetizations.
-            m_fin_loc = read_patch_magnetizations(sim, n_loc)
+            m_fin_loc = m_loc
             intra_zz = 0.0
             if do_zz:
+                p1_loc = [0.5 * (1.0 - float(x)) for x in m_fin_loc]
                 for u_loc, v_loc, w in local_intra:
-                    intra_zz += w * exact_zz_expectation(sim, u_loc, v_loc)
+                    intra_zz += w * exact_zz_expectation_from_p1(sim, u_loc, v_loc, p1_loc[u_loc], p1_loc[v_loc])
             bits_loc = sample_patch_shots(sim, n_loc, shots) if (do_shots and shots > 0) else None
             return m_mid_loc, m_fin_loc, float(intra_zz), bits_loc, layer_m_stats, layer_h_stats, n_rzz, n_rz
 
@@ -830,6 +833,7 @@ def estimate_fc_sv_gib(nq: int, n_patches: int, max_patch_qb: int | None = None)
 
 def _format_fc_task_label(cfg: Mapping[str, Any]) -> str:
     mode = str(cfg.get("mode", "fc_loom_fwd"))
+    m_tag = {"fc_loom_fwd": "fwd", "fc_loom_sc": "sc", "fc_loom_bridge": "br"}.get(mode, mode)
     nq = int(cfg.get("nq", 0))
     k_p = int(cfg.get("n_patches", 1))
     max_qb = cfg.get("max_patch_qb")
@@ -837,7 +841,7 @@ def _format_fc_task_label(cfg: Mapping[str, Any]) -> str:
     p = int(cfg.get("p", 0))
     b_val = int(cfg.get("bridge_bonds", 0))
     extra = f",B={b_val}" if (mode == "fc_loom_bridge" or b_val > 0) else ""
-    return f"{mode}({nq}Q,{k_p}x{qb_tag},p={p}{extra})"
+    return f"{m_tag}({nq}Q,{k_p}x{qb_tag},p={p}{extra})"
 
 
 def run_fc_sweep_with_stats(
@@ -851,7 +855,7 @@ def run_fc_sweep_with_stats(
     progress_label: str = "FC-Sweep",
     timeout_s: float | None = 1800.0,
 ) -> dict[str, Any]:
-    """Run FC Ghost Loom configs via a VRAM-gated LPT parallel subprocess pool."""
+    """Run FC Ghost Loom configs via a VRAM-gated parallel subprocess pool."""
     total = len(configs)
     if total == 0:
         return {
@@ -876,15 +880,8 @@ def run_fc_sweep_with_stats(
     if int(max_gpu_in_flight) > 0:
         gpu_cap = max(1, min(n_workers, int(max_gpu_in_flight)))
     elif has_gpu:
-        if eff_vram is not None and eff_vram >= 70.0:
-            tier_cap = 4
-        elif eff_vram is not None and eff_vram >= 36.0:
-            tier_cap = 3
-        elif eff_vram is not None and eff_vram >= 20.0:
-            tier_cap = 2
-        else:
-            tier_cap = 1
-        gpu_cap = max(1, min(n_workers, tier_cap))
+        # 1 concurrent GPU subprocess per physical GPU avoids NVIDIA multi-process OpenCL contention.
+        gpu_cap = max(1, min(n_workers, max(1, det_gpus)))
     else:
         gpu_cap = 0
 
@@ -904,22 +901,23 @@ def run_fc_sweep_with_stats(
         uses_gpu = bool(gmode != "cpu" and has_gpu and not (auto_cpu and eff_max_qb <= 16))
         if uses_gpu:
             n_gpu_tasks += 1
-        prio = (
-            1 if uses_gpu else 0,
-            float(est_sv_gib),
-            nq * int(cfg_copy.get("p", 1)),
-            1 if str(cfg_copy.get("mode", "")) == "fc_loom_sc" else 0,
-        )
+        # GPU tasks: shortest-first so fast 19Q-23Q points report immediately ahead of 28Q.
+        # CPU tasks: LPT (longest-first) for balanced multi-core packing.
+        is_sc = 1 if str(cfg_copy.get("mode", "")) == "fc_loom_sc" else 0
+        if uses_gpu:
+            sort_key = (0, float(est_sv_gib), float(nq * int(cfg_copy.get("p", 1))), float(is_sc))
+        else:
+            sort_key = (1, -float(nq * int(cfg_copy.get("p", 1))), -float(is_sc), 0.0)
         queue.append(
             {
                 "order_idx": idx,
                 "cfg": cfg_copy,
                 "uses_gpu": uses_gpu,
                 "est_sv_gib": est_sv_gib,
-                "prio": prio,
+                "sort_key": sort_key,
             }
         )
-    queue.sort(key=lambda item: item["prio"], reverse=True)
+    queue.sort(key=lambda item: item["sort_key"])
 
     results_by_idx: dict[int, dict[str, Any]] = {}
     in_flight: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, float, bool, dict[str, Any]]] = {}
