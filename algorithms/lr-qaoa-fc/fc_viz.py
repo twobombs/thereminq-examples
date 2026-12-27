@@ -368,14 +368,39 @@ def plot_fig_m2_fc_width_ceiling(
 def plot_fig_m3_patch_scaling_frontier(
     fc_rows: Sequence[Mapping[str, Any]],
     out_path: Path | str = "outputs/fig_m3_patch_scaling_frontier.png",
+    target_p: int | None = 3,
 ) -> Path:
-    """Fig M3: 56Q & 93Q Patch-Scaling Frontier against H2-1 and Helios-1 (r_factorized)."""
+    """Fig M3: 56Q & 93Q Patch-Scaling Frontier against H2-1 and Helios-1 (depth-separated)."""
     rows = [
         r for r in deduplicate_fc_rows(fc_rows)
         if r.get("status") in (None, "ok") and float(r.get("gamma_sign", 1.0)) > 0
     ]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.2), sharey=False)
     _apply_dark_style(fig, [ax1, ax2])
+    p_ref = int(target_p) if target_p is not None else 3
+    has_p5_any = False
+
+    def _collect_frontier(
+        sub: Sequence[Mapping[str, Any]],
+        mode_name: str,
+        p_filter: int,
+    ) -> dict[int, float]:
+        pts: dict[int, float] = {}
+        for r in sub:
+            if r.get("mode") != mode_name:
+                continue
+            if r.get("p") is not None and int(r["p"]) != p_filter:
+                continue
+            if mode_name != "fc_loom_bridge" and abs(float(r.get("lambda_loom", 1.0)) - 1.0) > 1e-9:
+                continue
+            k_p = int(r.get("n_patches", 0))
+            patch_qb = max(r.get("patch_sizes", [0])) if r.get("patch_sizes") else max(1, (int(r.get("nq", 1)) - 1) // max(1, k_p))
+            val = r.get("r_factorized") if r.get("r_factorized") is not None else r.get("r_shots")
+            if val is None:
+                continue
+            if patch_qb not in pts or float(val) > pts[patch_qb]:
+                pts[patch_qb] = float(val)
+        return pts
 
     for ax, target_nq, qpu_name, qpu_r, qpu_reff, qpu_col in (
         (ax1, 56, "quantinuum_H2-1", 0.8718, 0.0793, COLORS["h2"]),
@@ -383,27 +408,23 @@ def plot_fig_m3_patch_scaling_frontier(
     ):
         sub = [r for r in rows if int(r.get("nq", -1)) == target_nq]
         for mode_name, label, color, marker in (
-            ("fc_loom_fwd", "Mode 1 (fwd)", COLORS["mode1"], "o"),
-            ("fc_loom_sc", "Mode 2 (sc)", COLORS["mode2"], "s"),
-            ("fc_loom_bridge", "Mode 3 (bridge)", COLORS["bridge"], "^"),
+            ("fc_loom_fwd", f"Mode 1 (fwd, p={p_ref})", COLORS["mode1"], "o"),
+            ("fc_loom_sc", f"Mode 2 (sc, p={p_ref})", COLORS["mode2"], "s"),
+            ("fc_loom_bridge", f"Mode 3 (bridge, p={p_ref})", COLORS["bridge"], "^"),
         ):
-            pts: dict[int, float] = {}
-            for r in sub:
-                if r.get("mode") != mode_name:
-                    continue
-                if mode_name != "fc_loom_bridge" and abs(float(r.get("lambda_loom", 1.0)) - 1.0) > 1e-9:
-                    continue
-                k_p = int(r.get("n_patches", 0))
-                patch_qb = max(r.get("patch_sizes", [0])) if r.get("patch_sizes") else max(1, (target_nq - 1) // max(1, k_p))
-                val = r.get("r_factorized") if r.get("r_factorized") is not None else r.get("r_shots")
-                if val is None:
-                    continue
-                if patch_qb not in pts or float(val) > pts[patch_qb]:
-                    pts[patch_qb] = float(val)
+            pts = _collect_frontier(sub, mode_name, p_ref)
             if pts:
                 xs = sorted(pts.keys())
                 ys = [pts[x] for x in xs]
                 ax.plot(xs, ys, f"-{marker}", color=color, linewidth=1.9, markersize=6, label=label)
+
+        if p_ref == 3:
+            pts_p5 = _collect_frontier(sub, "fc_loom_fwd", 5)
+            if pts_p5:
+                has_p5_any = True
+                xs = sorted(pts_p5.keys())
+                ys = [pts_p5[x] for x in xs]
+                ax.plot(xs, ys, "--D", color=COLORS["gate_a"], linewidth=1.7, markersize=5, label="Mode 1 (fwd, p=5)")
 
         ax.axhline(qpu_r, color=qpu_col, linestyle="--", linewidth=1.5, label=f"{qpu_name} r={qpu_r:.4f} (r_eff={qpu_reff:.4f})")
         ax.set_title(f"{target_nq}Q FC Patch-Scaling Frontier")
@@ -411,7 +432,8 @@ def plot_fig_m3_patch_scaling_frontier(
         ax.set_ylabel("Approximation Ratio r_factorized")
         ax.legend(loc="lower right", fontsize=8.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
-    fig.suptitle("Fig M3: 56Q & 93Q FC Patch-Scaling Frontier (r_factorized vs. Exact Patch Width)", color=TEXT_COLOR, fontsize=12)
+    depth_note = f"p={p_ref} matched + p=5 frontier" if has_p5_any else f"p={p_ref}"
+    fig.suptitle(f"Fig M3: 56Q & 93Q FC Patch-Scaling Frontier ({depth_note}, r_factorized vs. Exact Patch Width)", color=TEXT_COLOR, fontsize=12)
     fig.tight_layout()
     return _save_fig(fig, out_path)
 
@@ -438,5 +460,6 @@ def build_all_fc_figures(
         )
         outputs["fig_m3"] = plot_fig_m3_patch_scaling_frontier(
             fc_rows, out_path=dest / "fig_m3_patch_scaling_frontier.png",
+            target_p=target_p,
         )
     return outputs

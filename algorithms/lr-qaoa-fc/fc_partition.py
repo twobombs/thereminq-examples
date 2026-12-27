@@ -519,8 +519,9 @@ def partition_fc_graph(
     method: str = "max_weight_kl",
     seed: int = 42,
     anchor: int | None = None,
+    patch_sizes: Sequence[int] | None = None,
 ) -> FCPartition:
-    """Partition an FC graph into balanced patches with Z2 gauge fixing and edge triage.
+    """Partition an FC graph into patches with Z2 gauge fixing and edge triage.
 
     Enforces exact edge-set disjointness:
         E_anchor U E_intra U E_bridge U E_loom == E(G)
@@ -542,7 +543,22 @@ def partition_fc_graph(
         raise ValueError(f"Anchor node {q0} is not in graph.")
 
     active_nodes = [n for n in nodes if n != q0]
-    sizes = balanced_patch_sizes(len(active_nodes), int(n_patches))
+    if patch_sizes is not None:
+        sizes = [int(s) for s in patch_sizes]
+        if len(sizes) < 1:
+            raise ValueError("patch_sizes must be non-empty.")
+        if any(s <= 0 for s in sizes):
+            raise ValueError(f"All entries in patch_sizes must be positive, got {sizes}.")
+        if len(sizes) != int(n_patches):
+            raise ValueError(
+                f"len(patch_sizes)={len(sizes)} does not match n_patches={n_patches}."
+            )
+        if sum(sizes) != len(active_nodes):
+            raise ValueError(
+                f"sum(patch_sizes)={sum(sizes)} does not match active node count {len(active_nodes)} (nq={nq})."
+            )
+    else:
+        sizes = balanced_patch_sizes(len(active_nodes), int(n_patches))
     if max_patch_qb is not None and max(sizes) > int(max_patch_qb):
         raise ValueError(
             f"Largest patch size {max(sizes)} exceeds max_patch_qb={max_patch_qb} "

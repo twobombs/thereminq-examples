@@ -20,6 +20,7 @@ Notes on QrackBridge compatibility:
 from __future__ import annotations
 
 import cmath
+import ctypes
 import math
 import sys
 import time
@@ -94,15 +95,56 @@ def _bridge_z_expectation(br: Any, q: int, pauli_z: Any) -> float:
 
 
 def _bridge_measure_shots(br: Any, n_qubits: int, shots: int) -> np.ndarray:
-    """Sample ``(shots, n_qubits)`` uint8 bitstrings from QrackBridge (wide-shot safe)."""
-    if shots <= 0 or n_qubits <= 0:
-        return np.empty((max(0, shots), max(0, n_qubits)), dtype=np.uint8)
-    raw = br.measure_shots(list(range(int(n_qubits))), int(shots))
-    arr = np.empty((len(raw), int(n_qubits)), dtype=np.uint8)
-    for s_idx, mask in enumerate(raw):
-        m_int = int(mask)
-        for q in range(int(n_qubits)):
-            arr[s_idx, q] = (m_int >> q) & 1
+    """Sample ``(shots, n_qubits)`` uint8 bitstrings from QrackBridge (wide-shot safe).
+
+    Works around an upstream libqrack bug where ``qbridge_measure_shots`` truncates
+    results to 32 bits for ``n_qubits > 32`` by calling ``qbridge_measure_shots_words``
+    directly (or falling back to 32-qubit chunks if unavailable).
+    """
+    n_q = int(n_qubits)
+    n_s = int(shots)
+    if n_s <= 0 or n_q <= 0:
+        return np.empty((max(0, n_s), max(0, n_q)), dtype=np.uint8)
+    if n_q <= 32:
+        raw = br.measure_shots(list(range(n_q)), n_s)
+        arr = np.empty((len(raw), n_q), dtype=np.uint8)
+        for s_idx, mask in enumerate(raw):
+            m_int = int(mask)
+            for q in range(n_q):
+                arr[s_idx, q] = (m_int >> q) & 1
+        return arr
+
+    # Bypass QrackBridge.measure_shots 32-bit truncation and broken has_qbridge_wide_shots flag.
+    from pyqrack.qrack_system import Qrack  # noqa: PLC0415
+
+    if hasattr(Qrack.qrack_lib, "qbridge_measure_shots_words") and getattr(br, "bid", None) is not None:
+        words = (n_q + 63) >> 6
+        out = (ctypes.c_ulonglong * (n_s * words))()
+        q_arr = (ctypes.c_ulonglong * n_q)(*range(n_q))
+        Qrack.qrack_lib.qbridge_measure_shots_words(br.bid, n_q, q_arr, n_s, out)
+        if hasattr(br, "_throw_if_error"):
+            br._throw_if_error()
+        arr = np.empty((n_s, n_q), dtype=np.uint8)
+        for s_idx in range(n_s):
+            base = s_idx * words
+            for w_idx in range(words):
+                word_val = int(out[base + w_idx])
+                q_start = w_idx << 6
+                q_end = min(n_q, q_start + 64)
+                for q in range(q_start, q_end):
+                    arr[s_idx, q] = (word_val >> (q - q_start)) & 1
+        return arr
+
+    # Fallback for older libqrack without qbridge_measure_shots_words: sample in 32Q slices.
+    arr = np.empty((n_s, n_q), dtype=np.uint8)
+    for q_start in range(0, n_q, 32):
+        q_end = min(n_q, q_start + 32)
+        chunk = list(range(q_start, q_end))
+        raw = br.measure_shots(chunk, n_s)
+        for s_idx, mask in enumerate(raw):
+            m_int = int(mask)
+            for j in range(len(chunk)):
+                arr[s_idx, q_start + j] = (m_int >> j) & 1
     return arr
 
 

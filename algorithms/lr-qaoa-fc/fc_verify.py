@@ -124,6 +124,21 @@ def _check_partitions_and_optima(dataset_dir: str | None = None) -> None:
             f"exact_edges={p_kl.exact_edge_count}/{p_kl.total_edge_count}"
         )
 
+    G93, _opt93, _mc93 = load_fc_problem(93, dataset_dir=dataset_dir, clone_if_missing=False)
+    p_custom = partition_fc_graph(
+        G93, n_patches=4, max_patch_qb=29, patch_sizes=(29, 29, 29, 5), method="max_weight_kl"
+    )
+    assert p_custom.patch_sizes == [29, 29, 29, 5], f"Unexpected patch_sizes: {p_custom.patch_sizes}"
+    assert math.isclose(
+        p_custom.anchor_weight + p_custom.intra_weight + p_custom.bridge_weight + p_custom.loom_weight,
+        p_custom.total_weight,
+        abs_tol=1e-12,
+    )
+    print(
+        f"[PASS] Partition 93Q custom 29-29-29-5Q: "
+        f"intra_w={p_custom.intra_weight:.2f} exact_edges={p_custom.exact_edge_count}/{p_custom.total_edge_count}"
+    )
+
 
 def _check_gpu_mode_parity(dataset_dir: str | None = None) -> None:
     for mode in ("fc_loom_fwd", "fc_loom_sc"):
@@ -225,6 +240,44 @@ def _check_bridge_convergence_6q() -> None:
     )
 
 
+def _check_bridge_wide_shots_40q() -> None:
+    """Verify _bridge_measure_shots returns intact bits for qubits >= 32 on 40Q QrackBridge."""
+    code = (
+        "import json, sys, numpy as np\n"
+        f"sys.path.insert(0, {str(MODULE_DIR)!r})\n"
+        f"sys.path.insert(0, {str(NATIVE_LRQAOA_DIR)!r})\n"
+        "from worker_fc_loom import apply_pre_import_env\n"
+        "apply_pre_import_env(device=-1)\n"
+        "import pyqrack as pq, fc_bridge_loom as fbl\n"
+        "n = 40; shots = 16\n"
+        "br = pq.QrackBridge(n, max_bonds=2, patches=4, is_gpu=False)\n"
+        "expected = np.array([q % 2 for q in range(n)], dtype=np.uint8)\n"
+        "for q in range(n):\n"
+        "    if expected[q] == 1:\n"
+        "        br.x(q)\n"
+        "arr = fbl._bridge_measure_shots(br, n, shots)\n"
+        "mismatches = int(np.sum(arr != expected[None, :]))\n"
+        "hi_ones = int(np.sum(arr[:, 32:]))\n"
+        "print('__WS40_JSON__' + json.dumps({'mismatches': mismatches, 'total': int(arr.size), 'hi_ones': hi_ones}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    data = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__WS40_JSON__"):
+            data = json.loads(line[len("__WS40_JSON__") :])
+            break
+    assert proc.returncode == 0 and data is not None, (
+        f"40Q wide-shot subprocess failed (exit={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert int(data["mismatches"]) == 0, f"40Q wide-shot bit mismatches: {data}"
+    assert int(data["hi_ones"]) > 0, f"Upper qubits 32..39 unexpectedly all zero: {data}"
+    print(
+        f"[PASS] QrackBridge 40Q wide-shot sampling: "
+        f"{data['mismatches']}/{data['total']} bit mismatches (qubits 32..39 intact)"
+    )
+
+
 def run_unit_suite(dataset_dir: str | None = None) -> None:
     print("=== ThereminQ Modular FC: Unit & Structural Self-Tests ===")
     _check_ascii_sources()
@@ -233,6 +286,7 @@ def run_unit_suite(dataset_dir: str | None = None) -> None:
     _check_gpu_mode_parity(dataset_dir=dataset_dir)
     _check_bridge_unit(dataset_dir=dataset_dir)
     _check_bridge_convergence_6q()
+    _check_bridge_wide_shots_40q()
     print("=== ALL UNIT TESTS PASSED ===")
 
 

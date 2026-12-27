@@ -55,7 +55,7 @@ from fc_partition import (  # noqa: E402
     reconstruct_bitstrings,
 )
 
-# Deduplication keys (Plan Phase 4 + gamma_sign so Gate B never overwrites forward runs).
+# Deduplication keys (Plan Phase 4 + gamma_sign + patch_sizes for asymmetric VRAM-packed splits).
 DEDUP_KEYS: tuple[str, ...] = (
     "mode",
     "gpu_mode",
@@ -64,10 +64,24 @@ DEDUP_KEYS: tuple[str, ...] = (
     "delta",
     "partition_method",
     "n_patches",
+    "patch_sizes",
     "bridge_bonds",
     "lambda_loom",
     "gamma_sign",
 )
+
+
+def _parse_patch_sizes(raw: str | Sequence[int] | None) -> list[int] | None:
+    """Parse optional custom patch sizes from a CSV string or integer sequence."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return None
+        return [int(tok.strip()) for tok in txt.split(",") if tok.strip()]
+    vals = [int(x) for x in raw]
+    return vals if vals else None
 
 
 def _attach_qpu_matched_metrics(
@@ -204,6 +218,8 @@ def _dedup_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         v = row.get(k)
         if isinstance(v, float):
             vals.append(round(v, 8))
+        elif isinstance(v, (list, tuple)):
+            vals.append(tuple(int(x) for x in v))
         else:
             vals.append(v)
     return tuple(vals)
@@ -728,6 +744,7 @@ def dispatch_fc_run(
     tol: float = 1e-4,
     seed: int = 42,
     anchor: int | None = None,
+    patch_sizes: Sequence[int] | None = None,
     auto_cpu: bool = True,
     dataset_dir: Path | str | None = None,
     out_jsonl: Path | str | None = None,
@@ -761,6 +778,9 @@ def dispatch_fc_run(
         cmd.extend(["--max-patch-qb", str(int(max_patch_qb))])
     if anchor is not None:
         cmd.extend(["--anchor", str(int(anchor))])
+    parsed_ps = _parse_patch_sizes(patch_sizes)
+    if parsed_ps is not None:
+        cmd.extend(["--patch-sizes", ",".join(str(x) for x in parsed_ps)])
     if not auto_cpu:
         cmd.append("--no-auto-cpu")
     if dataset_dir is not None:
@@ -818,15 +838,24 @@ def dispatch_fc_run(
     return rec
 
 
-def estimate_fc_sv_gib(nq: int, n_patches: int, max_patch_qb: int | None = None) -> float:
+def estimate_fc_sv_gib(
+    nq: int,
+    n_patches: int,
+    max_patch_qb: int | None = None,
+    patch_sizes: Sequence[int] | None = None,
+) -> float:
     """Pure-arithmetic upper bound on combined FP32 patch statevector GiB for (nq, n_patches)."""
-    n_active = max(1, int(nq) - 1)
-    k_eff = max(1, min(int(n_patches), n_active))
-    base, rem = divmod(n_active, k_eff)
-    sizes = [base + (1 if i < rem else 0) for i in range(k_eff)]
-    if max_patch_qb is not None and int(max_patch_qb) > 0:
-        cap = int(max_patch_qb)
-        sizes = [min(sz, cap) for sz in sizes]
+    parsed_ps = _parse_patch_sizes(patch_sizes)
+    if parsed_ps is not None:
+        sizes = list(parsed_ps)
+    else:
+        n_active = max(1, int(nq) - 1)
+        k_eff = max(1, min(int(n_patches), n_active))
+        base, rem = divmod(n_active, k_eff)
+        sizes = [base + (1 if i < rem else 0) for i in range(k_eff)]
+        if max_patch_qb is not None and int(max_patch_qb) > 0:
+            cap = int(max_patch_qb)
+            sizes = [min(sz, cap) for sz in sizes]
     total_bytes = sum((1 << sz) * 8 for sz in sizes)
     return float(total_bytes) / (1024.0 ** 3)
 
@@ -837,11 +866,16 @@ def _format_fc_task_label(cfg: Mapping[str, Any]) -> str:
     nq = int(cfg.get("nq", 0))
     k_p = int(cfg.get("n_patches", 1))
     max_qb = cfg.get("max_patch_qb")
-    qb_tag = f"{int(max_qb)}Q" if max_qb is not None else "?Q"
+    ps = _parse_patch_sizes(cfg.get("patch_sizes"))
+    if ps is not None and (min(ps) + 1 < max(ps)):
+        geom_tag = "-".join(str(x) for x in ps) + "Q"
+    else:
+        qb_tag = f"{int(max_qb)}Q" if max_qb is not None else "?Q"
+        geom_tag = f"{k_p}x{qb_tag}"
     p = int(cfg.get("p", 0))
     b_val = int(cfg.get("bridge_bonds", 0))
     extra = f",B={b_val}" if (mode == "fc_loom_bridge" or b_val > 0) else ""
-    return f"{m_tag}({nq}Q,{k_p}x{qb_tag},p={p}{extra})"
+    return f"{m_tag}({nq}Q,{geom_tag},p={p}{extra})"
 
 
 def run_fc_sweep_with_stats(
@@ -896,8 +930,14 @@ def run_fc_sweep_with_stats(
         nq = int(cfg_copy.get("nq", 15))
         k_p = int(cfg_copy.get("n_patches", 1))
         max_qb_raw = cfg_copy.get("max_patch_qb")
-        eff_max_qb = int(max_qb_raw) if max_qb_raw is not None else max(1, (nq - 1 + k_p - 1) // max(1, k_p))
-        est_sv_gib = estimate_fc_sv_gib(nq, k_p, max_patch_qb=max_qb_raw)
+        ps = _parse_patch_sizes(cfg_copy.get("patch_sizes"))
+        if ps is not None:
+            eff_max_qb = max(ps)
+        elif max_qb_raw is not None:
+            eff_max_qb = int(max_qb_raw)
+        else:
+            eff_max_qb = max(1, (nq - 1 + k_p - 1) // max(1, k_p))
+        est_sv_gib = estimate_fc_sv_gib(nq, k_p, max_patch_qb=max_qb_raw, patch_sizes=ps)
         uses_gpu = bool(gmode != "cpu" and has_gpu and not (auto_cpu and eff_max_qb <= 16))
         if uses_gpu:
             n_gpu_tasks += 1
@@ -1048,6 +1088,7 @@ def run_fc_sweep(
 
 def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
     delta = float(args.delta) if args.delta is not None else _io.default_paper_delta("FC", args.nq)
+    parsed_sizes = _parse_patch_sizes(args.patch_sizes)
     G, _opt, max_cut = load_fc_problem(args.nq, dataset_dir=args.dataset_dir, clone_if_missing=False)
     partition = partition_fc_graph(
         G,
@@ -1057,6 +1098,7 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
         method=args.partition_method,
         seed=args.seed,
         anchor=args.anchor,
+        patch_sizes=parsed_sizes,
     )
 
     n_gpus, vram_gib = probe_gpu_vram_gib()
@@ -1077,6 +1119,7 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
                 "delta": delta,
                 "partition_method": args.partition_method,
                 "n_patches": args.n_patches,
+                "patch_sizes": list(partition.patch_sizes),
                 "bridge_bonds": args.bridge_bonds,
                 "lambda_loom": args.lambda_loom,
                 "gamma_sign": args.gamma_sign,
@@ -1173,6 +1216,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--n-patches", type=int, default=3)
     ap.add_argument("--max-patch-qb", type=int, default=None)
+    ap.add_argument("--patch-sizes", type=str, default=None, help="Optional CSV patch widths (e.g. '29,29,29,5')")
     ap.add_argument("--partition-method", choices=["max_weight_kl", "sequential"], default="max_weight_kl")
     ap.add_argument("--bridge-bonds", type=int, default=0)
     ap.add_argument("--max-bonds", type=int, default=6)
@@ -1220,6 +1264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tol=args.tol,
         seed=args.seed,
         anchor=args.anchor,
+        patch_sizes=_parse_patch_sizes(args.patch_sizes),
         auto_cpu=not args.no_auto_cpu,
         dataset_dir=args.dataset_dir,
         out_jsonl=args.out_jsonl,
