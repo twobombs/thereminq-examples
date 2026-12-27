@@ -305,6 +305,40 @@ def plot_fig_m2_fc_width_ceiling(
             enforce_p=False,
         )
 
+    # Hollow markers showing Mode 1 evaluated against the exact low-shot QPU r_rand threshold.
+    matched_best: dict[int, float] = {}
+    for r in rows:
+        if r.get("status") not in (None, "ok"):
+            continue
+        if float(r.get("gamma_sign", 1.0)) < 0:
+            continue
+        if r.get("mode") != "fc_loom_fwd" or abs(float(r.get("lambda_loom", 1.0)) - 1.0) >= 1e-9:
+            continue
+        if target_p is not None and r.get("p") is not None and int(r["p"]) != int(target_p):
+            continue
+        nq = int(r.get("nq", -1))
+        if nq not in {56, 93}:
+            continue
+        val = r.get("r_eff_matched_qpu_shots")
+        if val is None or float(val) <= 0.0:
+            continue
+        if nq not in matched_best or float(val) > matched_best[nq]:
+            matched_best[nq] = float(val)
+    if matched_best:
+        m_xs = sorted(matched_best.keys())
+        m_ys = [matched_best[n] for n in m_xs]
+        ax.scatter(
+            m_xs,
+            m_ys,
+            s=85,
+            facecolors="none",
+            edgecolors=COLORS["mode1"],
+            linewidths=1.8,
+            marker="o",
+            zorder=6,
+            label="Mode 1 (QPU-matched shots)",
+        )
+
     # Quantinuum H2-1 and Helios-1 reference points.
     qpu = dict(QPU_REF_POINTS)
     if qpu_baselines:

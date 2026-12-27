@@ -8,7 +8,7 @@ are configured.
 Implements:
   - Mode 1 (``fc_loom_fwd``): circuit-faithful forward layer-synchronous loom.
   - Mode 2 (``fc_loom_sc``):  self-consistent iterative loom with exponential
-                              under-relaxation (alpha=0.4, adaptive halving to 0.2),
+                              under-relaxation (alpha=0.7, adaptive halving to >= 0.2),
                               T_max=8, convergence threshold 1e-4.
   - ``run_monolithic_exact``: exact N-qubit QrackSimulator reference (15Q-20Q).
   - Connected correlator residual ``chi_seam`` across E_loom.
@@ -648,7 +648,7 @@ def run_fc_loom_sc(
     gamma_sign: float = 1.0,
     shots: int = 1000,
     is_opencl: bool | None = None,
-    alpha: float = 0.4,
+    alpha: float = 0.7,
     t_max: int = 8,
     tol: float = 1e-4,
     seed: int = 42,
@@ -701,9 +701,9 @@ def run_fc_loom_sc(
             )
             m_tilde = step_traj["m_midpoint"]
             raw_res = float(np.max(np.abs(m_tilde[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
-            # Adaptive damping halving to 0.2 if residual increases.
+            # Adaptive damping halving down to 0.2 if residual increases.
             if t_idx > 1 and raw_res > prev_res + 1e-12:
-                cur_alpha = min(cur_alpha, 0.2)
+                cur_alpha = max(0.2, 0.5 * cur_alpha)
             m_next = (1.0 - cur_alpha) * m_curr + cur_alpha * m_tilde
             m_next[:, partition.anchor] = 1.0
             step_res = float(np.max(np.abs(m_next[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))

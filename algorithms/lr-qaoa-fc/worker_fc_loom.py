@@ -49,6 +49,7 @@ if str(NATIVE_LRQAOA_DIR) not in sys.path:
 import lrqaoa_io as _io  # noqa: E402
 from fc_partition import (  # noqa: E402
     FCPartition,
+    get_fc_qpu_reference,
     load_fc_problem,
     partition_fc_graph,
     reconstruct_bitstrings,
@@ -67,6 +68,29 @@ DEDUP_KEYS: tuple[str, ...] = (
     "lambda_loom",
     "gamma_sign",
 )
+
+
+def _attach_qpu_matched_metrics(
+    rec: dict[str, Any],
+    dataset_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Attach shot-matched upstream QPU r_eff metrics when available for rec['nq']."""
+    if rec.get("status") != "ok" or rec.get("nq") is None:
+        return rec
+    ref = get_fc_qpu_reference(int(rec["nq"]), dataset_dir=dataset_dir)
+    if ref is None:
+        return rec
+    thr = float(ref["qpu_r_rand_3sigma"])
+    rec["qpu_ref_backend"] = ref["backend"]
+    rec["qpu_ref_shots"] = int(ref["qpu_shots"])
+    rec["qpu_ref_r"] = round(float(ref["qpu_r"]), 6)
+    rec["qpu_ref_r_eff"] = round(float(ref["qpu_r_eff"]), 6)
+    rec["qpu_ref_r_rand_3sigma"] = round(thr, 6)
+    if rec.get("r_shots") is not None:
+        rec["r_eff_matched_qpu_shots"] = _io.compute_r_eff(float(rec["r_shots"]), thr)
+    if rec.get("r_factorized") is not None:
+        rec["r_eff_fac_matched_qpu_shots"] = _io.compute_r_eff(float(rec["r_factorized"]), thr)
+    return rec
 
 
 def choose_paging_qb(vram_gib: float | None) -> tuple[int, int]:
@@ -440,7 +464,7 @@ def _multi_patch_worker(
 
                 raw_res = float(np.max(np.abs(m_tilde[:, active_nodes] - m_curr[:, active_nodes])))
                 if t_idx > 1 and raw_res > prev_res + 1e-12:
-                    cur_alpha = min(cur_alpha, 0.2)
+                    cur_alpha = max(0.2, 0.5 * cur_alpha)
                 m_next = (1.0 - cur_alpha) * m_curr + cur_alpha * m_tilde
                 m_next[:, anchor] = 1.0
                 step_res = float(np.max(np.abs(m_next[:, active_nodes] - m_curr[:, active_nodes])))
@@ -696,10 +720,11 @@ def dispatch_fc_run(
     lambda_loom: float = 1.0,
     gamma_sign: float = 1.0,
     shots: int = 1000,
-    alpha: float = 0.4,
+    alpha: float = 0.7,
     t_max: int = 8,
     tol: float = 1e-4,
     seed: int = 42,
+    anchor: int | None = None,
     auto_cpu: bool = True,
     dataset_dir: Path | str | None = None,
     out_jsonl: Path | str | None = None,
@@ -731,6 +756,8 @@ def dispatch_fc_run(
         cmd.extend(["--delta", str(float(delta))])
     if max_patch_qb is not None:
         cmd.extend(["--max-patch-qb", str(int(max_patch_qb))])
+    if anchor is not None:
+        cmd.extend(["--anchor", str(int(anchor))])
     if not auto_cpu:
         cmd.append("--no-auto-cpu")
     if dataset_dir is not None:
@@ -1031,6 +1058,7 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
         bridge_bonds=args.bridge_bonds if args.mode == "fc_loom_bridge" else 0,
         method=args.partition_method,
         seed=args.seed,
+        anchor=args.anchor,
     )
 
     n_gpus, vram_gib = probe_gpu_vram_gib()
@@ -1078,6 +1106,7 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
             max_alloc_qb=alloc_qb,
         )
         res["est_sv_gib"] = round(sv_gib, 6)
+        _attach_qpu_matched_metrics(res, dataset_dir=args.dataset_dir)
         return res
 
     # single / cpu path (also used for fc_loom_bridge).
@@ -1124,6 +1153,7 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
     res["effective_device"] = int(dev)
     res["est_sv_gib"] = round(sv_gib, 6)
     res["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    _attach_qpu_matched_metrics(res, dataset_dir=args.dataset_dir)
     return res
 
 
@@ -1152,10 +1182,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lambda-loom", type=float, default=1.0)
     ap.add_argument("--gamma-sign", type=float, default=1.0)
     ap.add_argument("--shots", type=int, default=1000)
-    ap.add_argument("--alpha", type=float, default=0.4)
+    ap.add_argument("--alpha", type=float, default=0.7)
     ap.add_argument("--t-max", type=int, default=8)
     ap.add_argument("--tol", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--anchor", type=int, default=None, help="Explicit anchor vertex (default: max weighted degree)")
     ap.add_argument("--no-auto-cpu", action="store_true", help="Do not auto-route <=16Q patches to CPU")
     ap.add_argument("--dataset-dir", type=str, default=None)
     ap.add_argument("--out-jsonl", type=str, default=None)
@@ -1190,6 +1221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         t_max=args.t_max,
         tol=args.tol,
         seed=args.seed,
+        anchor=args.anchor,
         auto_cpu=not args.no_auto_cpu,
         dataset_dir=args.dataset_dir,
         out_jsonl=args.out_jsonl,

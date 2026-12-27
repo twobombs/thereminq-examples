@@ -80,6 +80,16 @@ def load_fc_problem(
     return _io.load_problem_graph("FC", nq=int(nq), dataset_dir=root)
 
 
+# Published upstream QPU FC specs for shot-matched r_eff normalization:
+# nq -> (backend, filename, default_delta, fallback_shots, fallback_r, fallback_r_eff, fallback_r_rand_3sigma)
+UPSTREAM_FC_QPU_SPECS: dict[int, tuple[str, str, float, int, float, float, float]] = {
+    15: ("H1-1E", "15_FC.npy", 0.63, 1000, 0.94087, 0.79698, 0.70877),
+    56: ("H2-1", "56_FC.npy", 0.20, 8, 0.87183, 0.07934, 0.86078),
+    93: ("quantinuum_helios_1", "93_FC.npy", 0.20, 10, 0.87473, 0.04863, 0.86832),
+}
+_FC_QPU_REF_CACHE: dict[tuple[int, str], dict[str, Any]] = {}
+
+
 def load_fc_qpu_baseline(
     backend: str,
     filename: str,
@@ -89,6 +99,53 @@ def load_fc_qpu_baseline(
     """Load an upstream QPU curve read-only via lrqaoa_io."""
     root = resolve_fc_dataset_dir(dataset_dir, clone_if_missing=False)
     return _io.load_qpu_curve(backend, filename, delta=delta, dataset_dir=root)
+
+
+def get_fc_qpu_reference(
+    nq: int,
+    dataset_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return shot-matched upstream QPU reference stats for an FC width (cached)."""
+    n_int = int(nq)
+    spec = UPSTREAM_FC_QPU_SPECS.get(n_int)
+    if spec is None:
+        return None
+    backend, filename, default_delta, fb_shots, fb_r, fb_reff, fb_thr = spec
+    root = resolve_fc_dataset_dir(dataset_dir, clone_if_missing=False)
+    cache_key = (n_int, str(root))
+    if cache_key in _FC_QPU_REF_CACHE:
+        return dict(_FC_QPU_REF_CACHE[cache_key])
+
+    ref: dict[str, Any] | None = None
+    try:
+        qpu = load_fc_qpu_baseline(backend, filename, delta=default_delta, dataset_dir=root)
+        rand = qpu.get("random")
+        if isinstance(rand, dict) and "threshold" in rand and qpu.get("r_eff") is not None:
+            ref = {
+                "backend": str(backend),
+                "nq": n_int,
+                "qpu_shots": int(qpu["shots"]),
+                "qpu_best_p": int(qpu["best_p"]),
+                "qpu_r": float(qpu["best_r"]),
+                "qpu_r_eff": float(qpu["r_eff"]),
+                "qpu_r_rand_3sigma": float(rand["threshold"]),
+            }
+    except (FileNotFoundError, OSError, KeyError, ValueError):
+        ref = None
+
+    if ref is None:
+        ref = {
+            "backend": str(backend),
+            "nq": n_int,
+            "qpu_shots": int(fb_shots),
+            "qpu_best_p": 3,
+            "qpu_r": float(fb_r),
+            "qpu_r_eff": float(fb_reff),
+            "qpu_r_rand_3sigma": float(fb_thr),
+        }
+
+    _FC_QPU_REF_CACHE[cache_key] = dict(ref)
+    return dict(ref)
 
 
 def canonical_edge(u: int, v: int) -> tuple[int, int]:

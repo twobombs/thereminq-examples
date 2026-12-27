@@ -88,6 +88,11 @@ def _bridge_rzz(br: Any, a: int, b: int, theta: float) -> None:
     br.mcmtrx([int(a)], cp_mat, int(b))
 
 
+def _bridge_z_expectation(br: Any, q: int, pauli_z: Any) -> float:
+    """Read exact <Z_q> via pauli_expectation (avoids QrackBridge.prob bug on pyqrack 2.35.0)."""
+    return float(br.pauli_expectation([int(q)], [pauli_z]))
+
+
 def _bridge_measure_shots(br: Any, n_qubits: int, shots: int) -> np.ndarray:
     """Sample ``(shots, n_qubits)`` uint8 bitstrings from QrackBridge (wide-shot safe)."""
     if shots <= 0 or n_qubits <= 0:
@@ -245,7 +250,7 @@ def _execute_bridge_trajectory(
             nodes = entry["nodes"]
             if entry["is_bridged"]:
                 for loc, global_node in enumerate(nodes):
-                    m_live[global_node] = 1.0 - 2.0 * float(sim_obj.prob(loc))
+                    m_live[global_node] = _bridge_z_expectation(sim_obj, loc, pauli_z)
             else:
                 m_loc = read_patch_magnetizations(sim_obj, entry["comp_n"])
                 for loc, global_node in enumerate(nodes):
@@ -299,7 +304,7 @@ def _execute_bridge_trajectory(
             nodes = entry["nodes"]
             if entry["is_bridged"]:
                 for loc, global_node in enumerate(nodes):
-                    m_post[global_node] = 1.0 - 2.0 * float(sim_obj.prob(loc))
+                    m_post[global_node] = _bridge_z_expectation(sim_obj, loc, pauli_z)
             else:
                 m_loc_post = read_patch_magnetizations(sim_obj, entry["comp_n"])
                 for loc, global_node in enumerate(nodes):
@@ -314,7 +319,7 @@ def _execute_bridge_trajectory(
         nodes = entry["nodes"]
         if entry["is_bridged"]:
             for loc, global_node in enumerate(nodes):
-                m_final[global_node] = 1.0 - 2.0 * float(sim_obj.prob(loc))
+                m_final[global_node] = _bridge_z_expectation(sim_obj, loc, pauli_z)
         else:
             m_loc = read_patch_magnetizations(sim_obj, entry["comp_n"])
             for loc, global_node in enumerate(nodes):
@@ -401,7 +406,7 @@ def run_fc_loom_bridge(
     gamma_sign: float = 1.0,
     shots: int = 1000,
     is_opencl: bool | None = None,
-    alpha: float = 0.4,
+    alpha: float = 0.7,
     t_max: int = 8,
     tol: float = 1e-4,
     seed: int = 42,
@@ -508,7 +513,7 @@ def run_fc_loom_bridge(
                 np.max(np.abs(m_tilde[:, partition.active_nodes] - m_curr[:, partition.active_nodes]))
             )
             if t_idx > 1 and raw_res > prev_res + 1e-12:
-                cur_alpha = min(cur_alpha, 0.2)
+                cur_alpha = max(0.2, 0.5 * cur_alpha)
             m_next = (1.0 - cur_alpha) * m_curr + cur_alpha * m_tilde
             m_next[:, partition.anchor] = 1.0
             step_res = float(

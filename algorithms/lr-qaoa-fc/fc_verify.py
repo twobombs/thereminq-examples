@@ -177,6 +177,53 @@ def _check_bridge_unit(dataset_dir: str | None = None) -> None:
     )
 
 
+def _check_bridge_convergence_6q() -> None:
+    """Verify full-bridge QrackBridge reproduces exact K=1 on a 6Q weighted FC graph."""
+    code = (
+        "import json, sys, networkx as nx, numpy as np\n"
+        f"sys.path.insert(0, {str(MODULE_DIR)!r})\n"
+        f"sys.path.insert(0, {str(NATIVE_LRQAOA_DIR)!r})\n"
+        "from worker_fc_loom import apply_pre_import_env\n"
+        "apply_pre_import_env(device=-1)\n"
+        "import fc_partition as fp, fc_loom_engine as fle, fc_bridge_loom as fbl\n"
+        "rng = np.random.default_rng(7)\n"
+        "G = nx.Graph()\n"
+        "pool = [0.1, 0.2, 0.3, 0.5, 1.0]\n"
+        "for i in range(6):\n"
+        "    for j in range(i + 1, 6):\n"
+        "        G.add_edge(i, j, weight=float(rng.choice(pool)))\n"
+        "mc = max(sum(d['weight'] for u, v, d in G.edges(data=True) if ((m >> u) & 1) != ((m >> v) & 1)) for m in range(1 << 6))\n"
+        "p_k1 = fp.partition_fc_graph(G, n_patches=1, method='max_weight_kl', bridge_bonds=0)\n"
+        "rk1 = float(fle.run_fc_loom_fwd(G, mc, p_k1, p=3, delta=0.63, shots=0, is_opencl=False)['r_factorized'])\n"
+        "p_b6 = fp.partition_fc_graph(G, n_patches=2, method='max_weight_kl', bridge_bonds=6)\n"
+        "res = fbl.run_fc_loom_bridge(G, mc, p_b6, p=3, delta=0.63, max_bonds=6, shots=0, is_opencl=False)\n"
+        "print('__BR6_JSON__' + json.dumps({\n"
+        "    'r_k1': rk1,\n"
+        "    'r_b6': float(res['r_factorized']),\n"
+        "    'n_loom': len(p_b6.loom_edges),\n"
+        "    'trunc': int(res['bridge_truncations']),\n"
+        "}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    data = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__BR6_JSON__"):
+            data = json.loads(line[len("__BR6_JSON__") :])
+            break
+    assert proc.returncode == 0 and data is not None, (
+        f"6Q QrackBridge convergence subprocess failed (exit={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    diff = abs(float(data["r_b6"]) - float(data["r_k1"]))
+    assert int(data["n_loom"]) == 0, f"Expected 0 loom edges at B=6, got {data['n_loom']}"
+    assert int(data["trunc"]) == 0, f"Expected 0 truncations at B=6, got {data['trunc']}"
+    assert diff < 1e-4, f"6Q full-bridge mismatch vs K=1: diff={diff:.2e} ({data})"
+    print(
+        f"[PASS] QrackBridge 6Q full-bridge convergence: "
+        f"r_K1={data['r_k1']:.6f} r_B6={data['r_b6']:.6f} diff={diff:.2e} trunc=0"
+    )
+
+
 def run_unit_suite(dataset_dir: str | None = None) -> None:
     print("=== ThereminQ Modular FC: Unit & Structural Self-Tests ===")
     _check_ascii_sources()
@@ -184,6 +231,7 @@ def run_unit_suite(dataset_dir: str | None = None) -> None:
     _check_partitions_and_optima(dataset_dir=dataset_dir)
     _check_gpu_mode_parity(dataset_dir=dataset_dir)
     _check_bridge_unit(dataset_dir=dataset_dir)
+    _check_bridge_convergence_6q()
     print("=== ALL UNIT TESTS PASSED ===")
 
 
