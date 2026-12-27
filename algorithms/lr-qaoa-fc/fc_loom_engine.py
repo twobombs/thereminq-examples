@@ -141,7 +141,10 @@ def make_patch_simulator(
 
 
 def apply_rzz(sim: Any, u: int, v: int, theta: float, pauli_z: Any) -> None:
-    """Apply exp(-i (theta/2) Z_u Z_v) via CNOT(u,v) RZ(theta, v) CNOT(u,v)."""
+    """Apply exp(-i (theta/2) Z_u Z_v) via native phase_parity or CNOT-RZ-CNOT."""
+    if hasattr(sim, "phase_parity"):
+        sim.phase_parity(float(theta), [int(u), int(v)])
+        return
     sim.mcx([int(u)], int(v))
     sim.r(pauli_z, float(theta), int(v))
     sim.mcx([int(u)], int(v))
@@ -294,6 +297,26 @@ def evaluate_shots_metrics(
     }
 
 
+def _allocate_flat_patch_sims(partition: FCPartition, is_opencl: bool) -> list[Any]:
+    """Allocate one flat QEngine simulator per patch (paged only past 26 qubits)."""
+    out: list[Any] = []
+    for pid in range(partition.n_patches):
+        n_q = len(partition.patches[pid])
+        large = n_q > 26
+        out.append(
+            make_patch_simulator(
+                qubit_count=n_q,
+                is_opencl=is_opencl,
+                is_schmidt_decompose=False,
+                is_stabilizer_hybrid=False,
+                is_tensor_network=False,
+                is_cpu_gpu_hybrid=large,
+                is_paged=large,
+            )
+        )
+    return out
+
+
 def _execute_patch_trajectory(
     partition: FCPartition,
     betas: np.ndarray,
@@ -305,6 +328,7 @@ def _execute_patch_trajectory(
     shots: int,
     compute_zz: bool,
     record_shots: bool,
+    sims: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Run all K patches in lockstep inside one process.
 
@@ -323,16 +347,11 @@ def _execute_patch_trajectory(
     max_w = partition.max_weight
     sp = float(gamma_sign)
 
-    sims = [
-        make_patch_simulator(
-            qubit_count=len(partition.patches[pid]),
-            is_opencl=is_opencl,
-            is_schmidt_decompose=True,
-            is_stabilizer_hybrid=False,
-            is_tensor_network=False,
-        )
-        for pid in range(k_patches)
-    ]
+    if sims is None:
+        sims = _allocate_flat_patch_sims(partition, is_opencl=is_opencl)
+    else:
+        for sim in sims:
+            sim.reset_all()
     for pid, sim in enumerate(sims):
         for loc in range(len(partition.patches[pid])):
             sim.h(loc)
@@ -459,12 +478,15 @@ def run_monolithic_exact(
     sp = float(gamma_sign)
 
     t0 = time.perf_counter()
+    large = nq > 26
     sim = make_patch_simulator(
         qubit_count=nq,
         is_opencl=is_opencl,
-        is_schmidt_decompose=True,
+        is_schmidt_decompose=False,
         is_stabilizer_hybrid=False,
         is_tensor_network=False,
+        is_cpu_gpu_hybrid=large,
+        is_paged=large,
     )
     for q in range(nq):
         sim.h(q)
@@ -638,30 +660,63 @@ def run_fc_loom_sc(
     use_gpu = _resolve_is_opencl(is_opencl)
     t0 = time.perf_counter()
 
-    # Initialize trajectory M^(0) from Mode 1 forward pass.
-    init_traj = _execute_patch_trajectory(
-        partition=partition,
-        betas=betas,
-        gammas=gammas,
-        lambda_loom=float(lambda_loom),
-        gamma_sign=float(gamma_sign),
-        is_opencl=use_gpu,
-        preset_m=None,
-        shots=0,
-        compute_zz=False,
-        record_shots=False,
-    )
-    m_curr = init_traj["m_midpoint"].copy()
-    cur_alpha = float(alpha)
-    prev_res = float("inf")
-    res_history: list[float] = []
-    converged = False
-    iters_done = 0
-    final_res = float("inf")
+    sims = _allocate_flat_patch_sims(partition, is_opencl=use_gpu)
+    try:
+        # Initialize trajectory M^(0) from Mode 1 forward pass.
+        init_traj = _execute_patch_trajectory(
+            partition=partition,
+            betas=betas,
+            gammas=gammas,
+            lambda_loom=float(lambda_loom),
+            gamma_sign=float(gamma_sign),
+            is_opencl=use_gpu,
+            preset_m=None,
+            shots=0,
+            compute_zz=False,
+            record_shots=False,
+            sims=sims,
+        )
+        m_curr = init_traj["m_midpoint"].copy()
+        cur_alpha = float(alpha)
+        prev_res = float("inf")
+        res_history: list[float] = []
+        converged = False
+        iters_done = 0
+        final_res = float("inf")
 
-    for t_idx in range(1, int(t_max) + 1):
-        iters_done = t_idx
-        step_traj = _execute_patch_trajectory(
+        for t_idx in range(1, int(t_max) + 1):
+            iters_done = t_idx
+            step_traj = _execute_patch_trajectory(
+                partition=partition,
+                betas=betas,
+                gammas=gammas,
+                lambda_loom=float(lambda_loom),
+                gamma_sign=float(gamma_sign),
+                is_opencl=use_gpu,
+                preset_m=m_curr,
+                shots=0,
+                compute_zz=False,
+                record_shots=False,
+                sims=sims,
+            )
+            m_tilde = step_traj["m_midpoint"]
+            raw_res = float(np.max(np.abs(m_tilde[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
+            # Adaptive damping halving to 0.2 if residual increases.
+            if t_idx > 1 and raw_res > prev_res + 1e-12:
+                cur_alpha = min(cur_alpha, 0.2)
+            m_next = (1.0 - cur_alpha) * m_curr + cur_alpha * m_tilde
+            m_next[:, partition.anchor] = 1.0
+            step_res = float(np.max(np.abs(m_next[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
+            res_history.append(round(raw_res, 8))
+            final_res = raw_res
+            m_curr = m_next
+            prev_res = raw_res
+            if raw_res < float(tol) or step_res < float(tol):
+                converged = True
+                break
+
+        # Final pass with converged/capped trajectory to evaluate exact ZZ & shots.
+        final_traj = _execute_patch_trajectory(
             partition=partition,
             betas=betas,
             gammas=gammas,
@@ -669,39 +724,13 @@ def run_fc_loom_sc(
             gamma_sign=float(gamma_sign),
             is_opencl=use_gpu,
             preset_m=m_curr,
-            shots=0,
-            compute_zz=False,
-            record_shots=False,
+            shots=int(shots),
+            compute_zz=True,
+            record_shots=(shots > 0),
+            sims=sims,
         )
-        m_tilde = step_traj["m_midpoint"]
-        raw_res = float(np.max(np.abs(m_tilde[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
-        # Adaptive damping halving to 0.2 if residual increases.
-        if t_idx > 1 and raw_res > prev_res + 1e-12:
-            cur_alpha = min(cur_alpha, 0.2)
-        m_next = (1.0 - cur_alpha) * m_curr + cur_alpha * m_tilde
-        m_next[:, partition.anchor] = 1.0
-        step_res = float(np.max(np.abs(m_next[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
-        res_history.append(round(raw_res, 8))
-        final_res = raw_res
-        m_curr = m_next
-        prev_res = raw_res
-        if raw_res < float(tol) or step_res < float(tol):
-            converged = True
-            break
-
-    # Final pass with converged/capped trajectory to evaluate exact ZZ & shots.
-    final_traj = _execute_patch_trajectory(
-        partition=partition,
-        betas=betas,
-        gammas=gammas,
-        lambda_loom=float(lambda_loom),
-        gamma_sign=float(gamma_sign),
-        is_opencl=use_gpu,
-        preset_m=m_curr,
-        shots=int(shots),
-        compute_zz=True,
-        record_shots=(shots > 0),
-    )
+    finally:
+        sims.clear()
 
     exp_cut_fac, r_fac = evaluate_factorized_energy(
         partition=partition,

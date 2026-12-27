@@ -19,6 +19,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import json
 import math
@@ -302,19 +303,27 @@ def _multi_patch_worker(
 
         shm = shared_memory.SharedMemory(name=shm_name)
         m_shared = np.ndarray((nq,), dtype=np.float64, buffer=shm.buf)
+        large_patch = n_loc > 26
+        sim = make_patch_simulator(
+            qubit_count=n_loc,
+            is_opencl=is_opencl,
+            is_schmidt_decompose=False,
+            is_stabilizer_hybrid=False,
+            is_tensor_network=False,
+            is_cpu_gpu_hybrid=large_patch,
+            is_paged=large_patch,
+        )
+        pass_count = 0
 
         def _run_one_pass(
             preset_m: np.ndarray | None,
             do_zz: bool,
             do_shots: bool,
         ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray | None, list[float], list[float], int, int]:
-            sim = make_patch_simulator(
-                qubit_count=n_loc,
-                is_opencl=is_opencl,
-                is_schmidt_decompose=True,
-                is_stabilizer_hybrid=False,
-                is_tensor_network=False,
-            )
+            nonlocal pass_count
+            if pass_count > 0:
+                sim.reset_all()
+            pass_count += 1
             for loc in range(n_loc):
                 sim.h(loc)
 
@@ -779,6 +788,239 @@ def dispatch_fc_run(
     return rec
 
 
+def estimate_fc_sv_gib(nq: int, n_patches: int, max_patch_qb: int | None = None) -> float:
+    """Pure-arithmetic upper bound on combined FP32 patch statevector GiB for (nq, n_patches)."""
+    n_active = max(1, int(nq) - 1)
+    k_eff = max(1, min(int(n_patches), n_active))
+    base, rem = divmod(n_active, k_eff)
+    sizes = [base + (1 if i < rem else 0) for i in range(k_eff)]
+    if max_patch_qb is not None and int(max_patch_qb) > 0:
+        cap = int(max_patch_qb)
+        sizes = [min(sz, cap) for sz in sizes]
+    total_bytes = sum((1 << sz) * 8 for sz in sizes)
+    return float(total_bytes) / (1024.0 ** 3)
+
+
+def _format_fc_task_label(cfg: Mapping[str, Any]) -> str:
+    mode = str(cfg.get("mode", "fc_loom_fwd"))
+    nq = int(cfg.get("nq", 0))
+    k_p = int(cfg.get("n_patches", 1))
+    max_qb = cfg.get("max_patch_qb")
+    qb_tag = f"{int(max_qb)}Q" if max_qb is not None else "?Q"
+    p = int(cfg.get("p", 0))
+    b_val = int(cfg.get("bridge_bonds", 0))
+    extra = f",B={b_val}" if (mode == "fc_loom_bridge" or b_val > 0) else ""
+    return f"{mode}({nq}Q,{k_p}x{qb_tag},p={p}{extra})"
+
+
+def run_fc_sweep_with_stats(
+    configs: Sequence[dict[str, Any]],
+    out_jsonl: Path | str | None = None,
+    workers: int = 0,
+    max_gpu_in_flight: int = 0,
+    vram_gib: float | None = None,
+    heartbeat_s: float = 15.0,
+    progress: bool = True,
+    progress_label: str = "FC-Sweep",
+    timeout_s: float | None = 1800.0,
+) -> dict[str, Any]:
+    """Run FC Ghost Loom configs via a VRAM-gated LPT parallel subprocess pool."""
+    total = len(configs)
+    if total == 0:
+        return {
+            "rows": [],
+            "workers_used": 0,
+            "gpu_cap": 0,
+            "batch_wall_s": 0.0,
+            "sum_task_wall_s": 0.0,
+            "parallel_speedup": 1.0,
+        }
+
+    cpu_cores = max(1, os.cpu_count() or 1)
+    if int(workers) > 0:
+        n_workers = max(1, min(int(workers), total))
+    else:
+        n_workers = max(1, min(total, 12, cpu_cores - 1 if cpu_cores >= 4 else cpu_cores))
+
+    det_gpus, det_vram = probe_gpu_vram_gib()
+    eff_vram = float(vram_gib) if vram_gib is not None else det_vram
+    has_gpu = det_gpus > 0 or (vram_gib is not None and float(vram_gib) > 0.0)
+
+    if int(max_gpu_in_flight) > 0:
+        gpu_cap = max(1, min(n_workers, int(max_gpu_in_flight)))
+    elif has_gpu:
+        if eff_vram is not None and eff_vram >= 70.0:
+            tier_cap = 4
+        elif eff_vram is not None and eff_vram >= 36.0:
+            tier_cap = 3
+        elif eff_vram is not None and eff_vram >= 20.0:
+            tier_cap = 2
+        else:
+            tier_cap = 1
+        gpu_cap = max(1, min(n_workers, tier_cap))
+    else:
+        gpu_cap = 0
+
+    vram_budget = (0.80 * eff_vram) if (has_gpu and eff_vram is not None and eff_vram > 0.0) else float("inf")
+
+    queue: list[dict[str, Any]] = []
+    n_gpu_tasks = 0
+    for idx, cfg in enumerate(configs):
+        cfg_copy = dict(cfg)
+        gmode = str(cfg_copy.get("gpu_mode", "single")).lower()
+        auto_cpu = bool(cfg_copy.get("auto_cpu", True))
+        nq = int(cfg_copy.get("nq", 15))
+        k_p = int(cfg_copy.get("n_patches", 1))
+        max_qb_raw = cfg_copy.get("max_patch_qb")
+        eff_max_qb = int(max_qb_raw) if max_qb_raw is not None else max(1, (nq - 1 + k_p - 1) // max(1, k_p))
+        est_sv_gib = estimate_fc_sv_gib(nq, k_p, max_patch_qb=max_qb_raw)
+        uses_gpu = bool(gmode != "cpu" and has_gpu and not (auto_cpu and eff_max_qb <= 16))
+        if uses_gpu:
+            n_gpu_tasks += 1
+        prio = (
+            1 if uses_gpu else 0,
+            float(est_sv_gib),
+            nq * int(cfg_copy.get("p", 1)),
+            1 if str(cfg_copy.get("mode", "")) == "fc_loom_sc" else 0,
+        )
+        queue.append(
+            {
+                "order_idx": idx,
+                "cfg": cfg_copy,
+                "uses_gpu": uses_gpu,
+                "est_sv_gib": est_sv_gib,
+                "prio": prio,
+            }
+        )
+    queue.sort(key=lambda item: item["prio"], reverse=True)
+
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    in_flight: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, float, bool, dict[str, Any]]] = {}
+    in_flight_vram = 0.0
+    gpu_in_flight = 0
+    sum_task_wall_s = 0.0
+    done_count = 0
+    t_start = time.perf_counter()
+    hb_timeout = max(1.0, float(heartbeat_s))
+
+    if progress:
+        v_note = f"{eff_vram:.1f} GiB" if eff_vram is not None else "n/a"
+        print(
+            f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
+            f"(gpu_cap={gpu_cap}, gpu_tasks={n_gpu_tasks}, vram={v_note})",
+            flush=True,
+        )
+
+    def _submit_one(executor: concurrent.futures.ThreadPoolExecutor, item: dict[str, Any]) -> concurrent.futures.Future[dict[str, Any]]:
+        c = dict(item["cfg"])
+        c.pop("out_jsonl", None)
+        return executor.submit(dispatch_fc_run, out_jsonl=None, timeout_s=float(timeout_s or 1800.0), **c)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+        while queue or in_flight:
+            dispatched = True
+            while queue and len(in_flight) < n_workers and dispatched:
+                dispatched = False
+                for q_idx, cand in enumerate(queue):
+                    c_gpu = bool(cand["uses_gpu"])
+                    c_vram = float(cand["est_sv_gib"]) if c_gpu else 0.0
+                    if c_gpu and gpu_cap > 0 and gpu_in_flight >= gpu_cap and len(in_flight) > 0:
+                        continue
+                    if c_gpu and (in_flight_vram + c_vram > vram_budget) and len(in_flight) > 0:
+                        continue
+                    item = queue.pop(q_idx)
+                    fut = _submit_one(pool, item)
+                    in_flight[fut] = (int(item["order_idx"]), c_vram, c_gpu, item["cfg"])
+                    if c_gpu:
+                        gpu_in_flight += 1
+                        in_flight_vram += c_vram
+                    dispatched = True
+                    break
+            if not in_flight:
+                break
+            done, _ = concurrent.futures.wait(
+                list(in_flight.keys()),
+                timeout=hb_timeout,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                if progress:
+                    elapsed = time.perf_counter() - t_start
+                    active = [_format_fc_task_label(c) for _o, _v, _g, c in list(in_flight.values())[:3]]
+                    print(
+                        f"[{progress_label}] heartbeat: {done_count}/{total} done, "
+                        f"in_flight={len(in_flight)}, queued={len(queue)}, "
+                        f"elapsed={elapsed:.1f}s, active={active}",
+                        flush=True,
+                    )
+                continue
+            for fut in done:
+                order_idx, c_vram, was_gpu, cfg_used = in_flight.pop(fut)
+                if was_gpu:
+                    gpu_in_flight = max(0, gpu_in_flight - 1)
+                    in_flight_vram = max(0.0, in_flight_vram - c_vram)
+                rec = fut.result()
+                results_by_idx[order_idx] = rec
+                sum_task_wall_s += float(rec.get("wall_time_s") or 0.0)
+                done_count += 1
+                if out_jsonl is not None:
+                    append_fc_telemetry(out_jsonl, rec)
+                if progress:
+                    elapsed = time.perf_counter() - t_start
+                    print(
+                        f"[{progress_label}] {done_count}/{total} ({100.0 * done_count / total:5.1f}%) "
+                        f"elapsed={elapsed:.1f}s in_flight={len(in_flight)} "
+                        f"{_format_fc_task_label(cfg_used)} status={rec.get('status')} "
+                        f"t={rec.get('wall_time_s')}s",
+                        flush=True,
+                    )
+
+    batch_wall_s = time.perf_counter() - t_start
+    speedup = sum_task_wall_s / max(batch_wall_s, 1e-9)
+    if progress:
+        print(
+            f"[{progress_label}] Done: {total} task(s), workers={n_workers}, gpu_cap={gpu_cap}, "
+            f"batch_wall={batch_wall_s:.2f}s, sum_task_wall={sum_task_wall_s:.2f}s, "
+            f"parallel_speedup={speedup:.2f}x",
+            flush=True,
+        )
+
+    rows = [results_by_idx[i] for i in range(total)]
+    return {
+        "rows": rows,
+        "workers_used": int(n_workers),
+        "gpu_cap": int(gpu_cap),
+        "batch_wall_s": round(batch_wall_s, 4),
+        "sum_task_wall_s": round(sum_task_wall_s, 4),
+        "parallel_speedup": round(speedup, 3),
+    }
+
+
+def run_fc_sweep(
+    configs: Sequence[dict[str, Any]],
+    out_jsonl: Path | str | None = None,
+    workers: int = 0,
+    max_gpu_in_flight: int = 0,
+    vram_gib: float | None = None,
+    heartbeat_s: float = 15.0,
+    progress: bool = True,
+    progress_label: str = "FC-Sweep",
+    timeout_s: float | None = 1800.0,
+) -> list[dict[str, Any]]:
+    """Run FC Ghost Loom configs in parallel and return rows in input order."""
+    return run_fc_sweep_with_stats(
+        configs,
+        out_jsonl=out_jsonl,
+        workers=workers,
+        max_gpu_in_flight=max_gpu_in_flight,
+        vram_gib=vram_gib,
+        heartbeat_s=heartbeat_s,
+        progress=progress,
+        progress_label=progress_label,
+        timeout_s=timeout_s,
+    )["rows"]
+
+
 def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
     delta = float(args.delta) if args.delta is not None else _io.default_paper_delta("FC", args.nq)
     G, _opt, max_cut = load_fc_problem(args.nq, dataset_dir=args.dataset_dir, clone_if_missing=False)
@@ -796,11 +1038,11 @@ def _run_internal_worker(args: argparse.Namespace) -> dict[str, Any]:
     auto_cpu = not bool(args.no_auto_cpu)
     largest_patch = max(partition.patch_sizes)
 
-    # VRAM pre-flight check for single-GPU large patches.
+    # VRAM pre-flight check for single-GPU large patches and QrackBridge.
     sv_bytes = sum((1 << len(p_nodes)) * 8 for p_nodes in partition.patches)
     sv_gib = sv_bytes / (1024.0 ** 3)
-    if args.gpu_mode == "single" and n_gpus > 0 and vram_gib is not None:
-        if sv_gib > 0.90 * vram_gib:
+    if (args.gpu_mode == "single" or args.mode == "fc_loom_bridge") and args.gpu_mode != "cpu" and n_gpus > 0 and vram_gib is not None:
+        if sv_gib > 0.80 * vram_gib:
             return {
                 "mode": args.mode,
                 "gpu_mode": args.gpu_mode,
