@@ -278,6 +278,56 @@ def _check_bridge_wide_shots_40q() -> None:
     )
 
 
+def _check_qpager_parity_14q(dataset_dir: str | None = None) -> None:
+    """Verify QPager (QRACK_MAX_PAGE_QB=12) matches flat QEngine on 14Q active FC."""
+    code = (
+        "import json, os, sys\n"
+        "os.environ['QRACK_OCL_DEFAULT_DEVICE'] = '-1'\n"
+        "os.environ['QRACK_MAX_PAGE_QB'] = '12'\n"
+        "os.environ['QRACK_MAX_PAGING_QB'] = '16'\n"
+        f"sys.path.insert(0, {str(MODULE_DIR)!r})\n"
+        f"sys.path.insert(0, {str(NATIVE_LRQAOA_DIR)!r})\n"
+        "import fc_partition as fp, fc_loom_engine as fle, lrqaoa_io as io\n"
+        f"G15, _opt, mc15 = fp.load_fc_problem(15, dataset_dir={dataset_dir!r}, clone_if_missing=False)\n"
+        "part = fp.partition_fc_graph(G15, n_patches=1, method='max_weight_kl')\n"
+        "r_flat = float(fle.run_fc_loom_fwd(G15, mc15, part, p=3, delta=0.63, shots=0, is_opencl=False)['r_factorized'])\n"
+        "sim_pg = fle.make_patch_simulator(\n"
+        "    14, is_opencl=False, is_schmidt_decompose=False,\n"
+        "    is_stabilizer_hybrid=False, is_tensor_network=False,\n"
+        "    is_cpu_gpu_hybrid=False, is_paged=True,\n"
+        ")\n"
+        "betas, gammas = io.linear_ramp_schedule(3, 0.63)\n"
+        "traj = fle._execute_patch_trajectory(\n"
+        "    part, betas, gammas, lambda_loom=1.0, gamma_sign=1.0,\n"
+        "    is_opencl=False, preset_m=None, shots=64, compute_zz=True, record_shots=True,\n"
+        "    sims=[sim_pg], need_midpoint=False,\n"
+        ")\n"
+        "_, r_pg = fle.evaluate_factorized_energy(part, traj['m_final'], traj['intra_zz_sum'], 0.0, mc15)\n"
+        "print('__PG14_JSON__' + json.dumps({\n"
+        "    'r_flat': r_flat,\n"
+        "    'r_paged': float(r_pg),\n"
+        "    'shots_shape': list(traj['bits'].shape),\n"
+        "}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    data = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__PG14_JSON__"):
+            data = json.loads(line[len("__PG14_JSON__") :])
+            break
+    assert proc.returncode == 0 and data is not None, (
+        f"14Q QPager parity subprocess failed (exit={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    diff = abs(float(data["r_flat"]) - float(data["r_paged"]))
+    assert diff < 1e-5, f"QPager 14Q parity mismatch: diff={diff:.2e} ({data})"
+    assert data["shots_shape"] == [64, 15], f"Unexpected QPager shots shape: {data['shots_shape']}"
+    print(
+        f"[PASS] QPager parity (14Q, page_qb=12): "
+        f"flat={data['r_flat']:.6f} paged={data['r_paged']:.6f} diff={diff:.2e}"
+    )
+
+
 def run_unit_suite(dataset_dir: str | None = None) -> None:
     print("=== ThereminQ Modular FC: Unit & Structural Self-Tests ===")
     _check_ascii_sources()
@@ -287,6 +337,7 @@ def run_unit_suite(dataset_dir: str | None = None) -> None:
     _check_bridge_unit(dataset_dir=dataset_dir)
     _check_bridge_convergence_6q()
     _check_bridge_wide_shots_40q()
+    _check_qpager_parity_14q(dataset_dir=dataset_dir)
     print("=== ALL UNIT TESTS PASSED ===")
 
 

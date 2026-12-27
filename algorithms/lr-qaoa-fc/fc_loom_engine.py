@@ -319,13 +319,19 @@ def evaluate_shots_metrics(
 
 
 def _max_flat_qb(is_opencl: bool) -> int:
-    """Return max unpaged patch width respecting QRACK_MAX_ALLOC_QB on GPU."""
+    """Return max unpaged patch width (<= 29Q on GPU, <= 26Q on CPU).
+
+    Unpaged QEngineOCL buffers >= 30Q (>= 8 GiB) segfault in libqrack's
+    32-bit OpenCL path; patches >= 30Q must route through QPager with
+    QRACK_MAX_PAGE_QB <= 28.
+    """
     if not is_opencl:
         return 26
     try:
-        return max(26, int(os.environ.get("QRACK_MAX_ALLOC_QB", "26")))
+        cap = int(os.environ.get("QRACK_MAX_ALLOC_QB", "29"))
     except ValueError:
-        return 26
+        cap = 29
+    return max(26, min(29, cap))
 
 
 def _allocate_flat_patch_sims(partition: FCPartition, is_opencl: bool) -> list[Any]:
@@ -342,7 +348,7 @@ def _allocate_flat_patch_sims(partition: FCPartition, is_opencl: bool) -> list[A
                 is_schmidt_decompose=False,
                 is_stabilizer_hybrid=False,
                 is_tensor_network=False,
-                is_cpu_gpu_hybrid=large,
+                is_cpu_gpu_hybrid=False,
                 is_paged=large,
             )
         )
@@ -518,7 +524,7 @@ def run_monolithic_exact(
         is_schmidt_decompose=False,
         is_stabilizer_hybrid=False,
         is_tensor_network=False,
-        is_cpu_gpu_hybrid=large,
+        is_cpu_gpu_hybrid=False,
         is_paged=large,
     )
     for q in range(nq):

@@ -203,6 +203,7 @@ def apply_pre_import_env(
         env_map["QRACK_MAX_PAGING_QB"] = str(int(max_paging_qb))
     if max_alloc_qb is not None:
         env_map["QRACK_MAX_ALLOC_QB"] = str(int(max_alloc_qb))
+        env_map["QRACK_MAX_PAGE_QB"] = str(min(28, int(max_alloc_qb)))
     if omp_threads is not None and int(omp_threads) > 0:
         t_str = str(int(omp_threads))
         for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -351,7 +352,7 @@ def _multi_patch_worker(
             is_schmidt_decompose=False,
             is_stabilizer_hybrid=False,
             is_tensor_network=False,
-            is_cpu_gpu_hybrid=large_patch,
+            is_cpu_gpu_hybrid=False,
             is_paged=large_patch,
         )
         pass_count = 0
