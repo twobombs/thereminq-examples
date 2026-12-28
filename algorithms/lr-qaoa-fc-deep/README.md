@@ -7,7 +7,8 @@
 > - Both [`../lr-qaoa/`](../lr-qaoa/) and [`../lr-qaoa-fc/`](../lr-qaoa-fc/) remain **strictly read-only**.
 > - All Python source files are strictly ASCII-only and OpenCL / CPU only (no CUDA or ROCm dependencies).
 > - `pyqrack` is **never** imported in coordinator modules; every quantum run executes in isolated `worker_fc_loom.py` (or D0) subprocesses.
-> - Open in Google Colab (plain-text link): https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/algorithms/lr-qaoa-fc-deep/lr_qaoa_fc_deep.ipynb
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/algorithms/lr-qaoa-fc-deep/lr_qaoa_fc_deep.ipynb)
 
 ---
 
