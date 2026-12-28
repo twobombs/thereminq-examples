@@ -1,8 +1,8 @@
-# Deep-Circuit LR-QAOA Frontier (`p = 3 -> 50`) — `algorithms/lr-qaoa-fc-deep/`
+# Deep-Circuit LR-QAOA Frontier (`p = 3 -> 200`) — `algorithms/lr-qaoa-fc-deep/`
 
 > **Isolated Deep-Circuit Continuation of the ThereminQ Modular FC Track**
 >
-> This directory extends the concluded shallow FC Ghost Loom experiments ([`../lr-qaoa-fc/`](../lr-qaoa-fc/), verified on 40 GiB A100 at commit `22269dd`) to deep linear-ramp QAOA circuits (`p in {3, 5, 7, 10, 15, 20, 30, 50}`) across `15Q`, `50Q`, `56Q`, and `93Q` dense Fully Connected ($K_N$) Weighted Max-Cut instances (`arXiv:2502.06471v2`).
+> This directory extends the concluded shallow FC Ghost Loom experiments ([`../lr-qaoa-fc/`](../lr-qaoa-fc/), verified on 40 GiB A100 at commit `22269dd`, `109` rows) to the ultra-deep linear-ramp QAOA frontier (`p in {3, 5, 7, 10, 15, 20, 30, 50, 75, 100, 150, 200}`, `238` rows at commit `df54eb8` / code `12935d1`; **`347` combined deduplicated rows**) across `15Q`, `50Q`, `56Q`, and `93Q` dense Fully Connected ($K_N$) Weighted Max-Cut instances (`arXiv:2502.06471v2`).
 >
 > - Both [`../lr-qaoa/`](../lr-qaoa/) and [`../lr-qaoa-fc/`](../lr-qaoa-fc/) remain **strictly read-only**.
 > - All Python source files are strictly ASCII-only and OpenCL / CPU only (no CUDA or ROCm dependencies).
@@ -31,6 +31,8 @@
 | [`plot_fc_depth_frontier.py`](./plot_fc_depth_frontier.py) | Stage D4 constrained power-law fitter $r_{\text{fac}}(p) = r_{\text{sat}}(K) - A p^{-\alpha}$, `r_sat` vs. `exact_weight_frac` regression, Decision Matrix evaluator, and dark-mode Figures D1-D3 (`dpi=160`). |
 | [`test_fc_depth_frontier.py`](./test_fc_depth_frontier.py) | Automated ASCII-only unit tests and live end-to-end `--track smoke` CPU verification suite (including `--resume`). |
 | [`lr_qaoa_fc_deep.ipynb`](./lr_qaoa_fc_deep.ipynb) | Locally printable Colab/Jupyter runner with Cell 0 `#@param` toggles covering unit checks and Stages D0-D4. |
+| [`docs/ThereminQ Modular FC — Unified Shallow-to-Deep LR-QAOA Frontier Report.pdf`](./docs/ThereminQ%20Modular%20FC%20%E2%80%94%20Unified%20Shallow-to-Deep%20LR-QAOA%20Frontier%20Report.pdf) | 8-page unified report covering shallow QPU benchmarks (`p=3-5`, `109` rows) through the ultra-deep frontier (`p=3->200`, `238` rows; **`347` rows total**). |
+| [`docs/Deep-Circuit LR-QAOA Frontier Technical Report.pdf`](./docs/Deep-Circuit%20LR-QAOA%20Frontier%20Technical%20Report.pdf) | 5-page technical report for Stages D0-D5 (`df54eb8` / code `12935d1`, 40 GiB A100, `238` rows). |
 | [`docs/Deep-Circuit_LR-QAOA_Frontier_Execution_Plan.pdf`](./docs/Deep-Circuit_LR-QAOA_Frontier_Execution_Plan.pdf) | Execution plan specification PDF. |
 
 ---
@@ -70,37 +72,69 @@ python3 algorithms/lr-qaoa-fc-deep/plot_fc_depth_frontier.py \
 
 ---
 
-## Verified 80 GiB GPU Results (Commit `2800b26`, `TRACK=fast`, `p = 3 -> 50`)
+## Verified Complete 40 GiB A100 Results (`df54eb8` / Code `12935d1`, `TRACK=fast`, `p = 3 -> 200`)
 
-Executed end-to-end on Colab 80 GiB GPU (`215` deduplicated telemetry rows from `231` raw, zero kernel `pyqrack` leaks).
+Executed end-to-end on a single **40.0 GiB NVIDIA A100 GPU** (`pyqrack 2.35.0`, `7/7` unit tests passing, zero kernel `pyqrack` leaks, **`238` deduplicated telemetry rows**; **`347` combined** with shallow `22269dd` [`109` rows]). All `19/19` Stage D5 ultra-deep tasks completed in `842.52 s` (`14.0 min`). See full write-ups in [`Deep-Circuit LR-QAOA Frontier Technical Report.pdf`](./docs/Deep-Circuit%20LR-QAOA%20Frontier%20Technical%20Report.pdf) and [`ThereminQ Modular FC — Unified Shallow-to-Deep LR-QAOA Frontier Report.pdf`](./docs/ThereminQ%20Modular%20FC%20%E2%80%94%20Unified%20Shallow-to-Deep%20LR-QAOA%20Frontier%20Report.pdf).
 
-### Hypothesis Scorecard (H1-H4)
+### Stage D5 Ultra-Deep Frontier (`p = 50 -> 200`, $\Delta = 0.20$, GPU Flat)
 
-| Hypothesis | Outcome | Key Evidence |
-| :--- | :--- | :--- |
-| **H1 (Monotonic Lift & $r_{\text{sat}} < 1$)** | Split (lift confirmed; ceiling not yet reached) | Every geometry climbed strictly monotonically through `p_max` (`50Q 2x25Q`: `0.8700 -> 0.9644`; `56Q 3x19Q`: `0.8785 -> 0.9480`; `93Q 4x23Q`: `0.8887 -> 0.9497`). All 8 free `r_sat` fits pinned at `1.0` (`p = 50` has not yet saturated with Ghost Loom active). |
-| **H2 (Ghost Loom Mean-Field Growth)** | Strongly Confirmed (Attribution Reversal) | `56Q 4x14Q` `loom_lift` grew **17.7x** (`p=3`: `+0.00107` -> `p=50`: `+0.01888`). `93Q 6x16Q` `loom_lift` grew **~25x** (`p=3`: `+0.0013` -> `p=50`: `+0.0321`). |
-| **H3 (Seam-Field Phase Aliasing)** | Threshold Crossed, No Instability | Gate D1-G tripped on `93Q 6x16Q` at `p=50` ($\theta_{\text{seam}}^{\max} = 3.4596\text{ rad} \ge \pi$), triggering Branch D1-B. No dip or oscillation occurred, Mode 1 (`fwd`) tracked Mode 2 (`sc`) within `0.001133`, and lowering $\Delta \in \{0.15, 0.10\}$ strictly lowered accuracy. |
-| **H4 (Anchor-Shift Decay & Gate B)** | Confirmed | On `15Q`, `delta_r_anchor` decayed `+0.03809` (`p=3`) -> `+0.00572` (`p=50`) while exact `15Q` reached `0.99114`. Gate B (`-gamma`) remained deeply negative (`max_r_eff_shots = -0.87404`, `max_r_eff_fac = -0.88516`). |
+Values in parentheses show the decoupled ($\lambda = 0$) baseline at `p = 100` and `p = 200`. Every tested width climbed strictly monotonically (`mono=True`, `first_dip_p=None`) past `98.5%-99.1%` of the exact CPLEX optimum.
 
-### Deep-Circuit Attribution Reversal (`Delta = 0.20`, CPU)
+| Config (Patch VRAM) | `p = 50` | `p = 75` | `p = 100` ($\lambda=0$) | `p = 150` | `p = 200` ($\lambda=0$) | Loom Lift | Peak $\theta_{\text{seam}}^{\max}$ | Time (`p=200`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `50Q 2x25Q` (`256 MiB`) | `0.9644` | `0.9750` | `0.9821` (—) | `0.9890` | **`0.9913`** (—) | — | `2.261 rad` | `79.92 s` |
+| `56Q 3x19Q` (`4 MiB`) | `0.9480` | `0.9618` | `0.9715` (`0.9371`) | `0.9811` | **`0.9853`** (`0.9337`) | **`+0.05156`** | `3.663 rad` | **`5.99 s`** |
+| `93Q 4x23Q` (`64 MiB`) | `0.9497` | `0.9628` | `0.9718` (`0.9359`) | `0.9829` | **`0.9884`** (`0.9390`) | **`+0.04941`** | `4.184 rad` | **`52.10 s`** |
 
-| Config | `p = 3` | `p = 15` | `p = 30` | `p = 50` |
-| :--- | ---: | ---: | ---: | ---: |
-| `56Q 4x14Q` — `kl` decoupled ($\lambda=0$) | `0.8723` | `0.9052` | `0.9156` | `0.9240` |
-| `56Q 4x14Q` — `kl` + Ghost Loom ($\lambda=1$) | `0.8734` | `0.9069` | `0.9252` | `0.9429` |
-| `56Q 4x14Q` — `loom_lift` on `kl` | `+0.0011` | `+0.0017` | `+0.0096` | `+0.0189` |
-| `56Q 4x14Q` — `seq` ($\lambda=0$ / $\lambda=1$) | — | `0.8917` / `0.8976` | — | `0.8986` / `0.9411` (`+0.0425`) |
-| `93Q 6x16Q` — `kl` decoupled ($\lambda=0$) | `0.8820` | `0.9045` | `0.9108` | `0.9146` |
-| `93Q 6x16Q` — `kl` + Ghost Loom ($\lambda=1$) | `0.8833` | `0.9095` | `0.9282` | `0.9467` |
-| `93Q 6x16Q` — `loom_lift` on `kl` | `+0.0013` | `+0.0050` | `+0.0174` | `+0.0321` |
+- **Causal Forward (`fc_loom_fwd`) Beats Self-Consistent (`fc_loom_sc`) at `p = 200`:**
+  - `56Q 3x19Q`: `fwd` (`0.9853`, `5.99 s`) beats `sc` (`T=8`, `0.9848`, `41.94 s`, **7.0x faster**, `diff = -0.00049`).
+  - `93Q 4x23Q`: `fwd` (`0.9884`, `52.10 s`) beats `sc` (`T=4`, `0.9834`, `297.26 s`, **5.7x faster**, `diff = -0.00502`).
+- **Adiabatic Immunity Past $\pi$:** Peak seam angles reached `3.663 rad` (`56Q 3x19Q`) and `4.184 rad` (`93Q 4x23Q`) with zero aliasing collapse because the LR-QAOA schedule ($\gamma_k = ((k+1)/p)\Delta$, $\beta_k = (1 - k/p)\Delta$) concentrates max $\gamma_k$ in late frozen layers where $\beta_k \to 0$ and $e^{-i\theta_i^{(k)} Z_i/2}$ commutes with the computational basis.
+- **Branch D1-B ($\Delta \in \{0.15, 0.10\}$):** Lowering $\Delta$ keeps $\theta_{\text{seam}}^{\max} < \pi$ (`2.042` / `1.134 rad` on `93Q 4x23Q p=50`) but reduces `r_fac` by `0.0096-0.0212` (`93Q`: `0.9497 -> 0.9401 -> 0.9285`; `56Q`: `0.9480 -> 0.9387 -> 0.9281`).
 
-### Depth-vs-VRAM Pareto & Stage D3 Controls
+### `93Q` Pareto Dominance (`Helios-1` vs. High-VRAM Width vs. Commodity Depth, $\Delta = 0.20$)
 
-- **Commodity 64 MiB GPU beats 24 GiB `QPager` by 35x-62x:** `93Q 4x23Q` hit `0.9185` at `p=15` (`6.17 s`) vs. `30-30-30-2Q` `p=10` (`0.9142`, `384.19 s`), `0.9246` at `p=20` (`7.37 s`) vs. `29-29-29-5Q` `p=15` (`0.9220`, `259.15 s`), and `0.9497` at `p=50` (`14.46 s`).
-- **`50Q 2x25Q` vs. `H2-1`:** `0.8773` at `p=4` (`4.35 s`), `0.9083` at `p=10` (`6.54 s`, where `H2-1` failed $3\sigma$), and `0.9644` at `p=50` (`21.25 s`).
-- **Stage D3 Controls:** `56Q 4x14Q` 5-anchor at `p=15` (`0.9064`-`0.9127`, $\sigma = 0.00244$, all 5 > `H2-1`); `20Q 2x10Q` `QrackBridge` had `trunc=0` through `p=15` with growing coherent gain (`+0.0141` -> `+0.0183` -> `+0.0201`, reaching `0.9294`).
-- **Convergence Exponent $\alpha$ (`r_sat = 1.0`):** Scales cleanly with `exact_weight_frac` — `50Q 2x25Q` (`0.621`): `0.389`, `56Q 2x28Q` (`0.619`): `0.302`, `56Q 3x19Q` (`0.469`): `0.277`, `56Q 4x14Q` (`0.394`): `0.244`, `93Q 4x23Q` (`0.355`): `0.246`, `93Q 6x16Q` (`0.272`): `0.230`.
+| `93Q` Configuration | Patch VRAM / Backend | Depth (`p`) | `r_fac` (or QPU `r`) | Wall Time | Gap to CPLEX |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Quantinuum `Helios-1` (QPU)** | 12,834 2Q gates, 10 shots | 3 | `0.8747` | — | `12.53%` |
+| `93Q 6x16Q` ($\lambda=1$) | `512 KiB` / CPU | 3 | `0.8833` | `9.17 s` | `11.67%` |
+| `93Q 30-30-30-2Q` ($\lambda=1$) | `8 GiB` / A100 `QPager` (`24 GiB`) | 10 | `0.9142` | `399.96 s` | `8.58%` |
+| `93Q 29-29-29-5Q` ($\lambda=1$) | `4 GiB` / A100 flat (`16 GiB`) | 15 | `0.9220` | `270.08 s` | `7.80%` |
+| `93Q 4x23Q` ($\lambda=1$) | `64 MiB` / A100 flat | 30 | `0.9343` | `10.00 s` | `6.57%` |
+| `93Q 6x16Q` ($\lambda=1$) | `512 KiB` / CPU | 50 | `0.9467` | `74.73 s` | `5.33%` |
+| **`93Q 4x23Q` ($\lambda=1$)** | **`64 MiB` / A100 flat** | **200** | **`0.9884`** | **`52.10 s`** | **`1.16%`** |
+
+Scaling depth on `64 MiB/patch` (`4x23Q`, `p=200`) runs **7.7x faster** than `30-30-30-2Q` (`24 GiB QPager`, `p=10`) while cutting the remaining gap to the exact CPLEX optimum by **86%** (`8.58% -> 1.16%`).
+
+### Shallow-to-Ultra-Deep Attribution Reversal (`p = 3 -> 200`, $\Delta = 0.20$)
+
+| Config & Depth | `seq` ($\lambda=0$) | `kl` ($\lambda=0$) | `seq` ($\lambda=1$) | `kl` ($\lambda=1$) | Loom Lift (on `kl`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `56Q 4x14Q`, `p = 3` (CPU) | `0.86180` | `0.87228` | — | `0.87335` | `+0.00107` |
+| `56Q 4x14Q`, `p = 15` (CPU) | `0.8917` | `0.9052` | `0.8976` | `0.9069` | `+0.00174` |
+| `56Q 4x14Q`, `p = 50` (CPU) | `0.8986` | `0.9240` | `0.9411` | `0.9429` | `+0.01888` |
+| `56Q 3x19Q`, `p = 200` (`4 MiB` GPU) | — | `0.9337` | — | **`0.9853`** | **`+0.05156`** |
+| `93Q 4x23Q`, `p = 200` (`64 MiB` GPU) | — | `0.9390` | — | **`0.9884`** | **`+0.04941`** |
+
+### Stage D3 Deep Negative Controls & Invariance Verification
+
+| Wide Negative Control ($-\gamma_k$, `p = 50`, CPU) | `r_fac` | `r_shots` | `r_eff` (1k) | `r_eff_qpu` | Peak $\theta_{\text{seam}}^{\max}$ | Verdict |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `56Q 4x14Q` (vs. `0.9429` at $+\gamma_k$) | `0.4654` | `0.4700` | **`-2.0994`** | **`-2.8066`** | `4.397 rad` | **PASS ($\le 0$)** |
+| `93Q 6x16Q` (vs. `0.9467` at $+\gamma_k$) | `0.6439` | `0.6443` | **`-1.4203`** | **`-1.7013`** | `6.205 rad` | **PASS ($\le 0$)** |
+
+- **Anchor Invariance (`56Q 4x14Q`):** Tight spread across 5 anchors at both `p = 3` ($\sigma = 0.00065$) and `p = 15` (`min=0.9064`, `max=0.9127`, $\sigma = 0.002436$, all 5 > `H2-1`).
+- **Zero-Truncation `QrackBridge` Scaling (`20Q 2x10Q`):** `trunc=0` through `p = 15`, with coherent gain growing monotonically (`+0.0141` at `p=3` -> `+0.0183` at `p=7` -> `+0.0201` at `p=15`, reaching `0.9294`).
+- **Stage D0 (`15Q`, `p = 3 -> 50`, $\Delta = 0.63$):** Exact `15Q` reached `0.99114`, gauge-fixed `K=1` reached `0.99686`, Gate A `delta_r_anchor` decayed `+0.03809` -> `+0.00572`, Gate B collapsed to `max_r_eff = -0.89441`.
+
+### Stage D4 Regime Split, Scaling Laws, VRAM Guardrail & Reproducibility Notes
+
+- **Asymptotic Saturation Split:** On `93Q 6x16Q` decoupled ($\lambda = 0$), unconstrained power-law fitting converges strictly below unity at **`r_sat = 0.9531`** (`r_sat_pinned=False`, `R2_unit = 0.9904`). Every Ghost Loom ($\lambda = 1$) geometry pins at `r_sat = 1.0`.
+- **Convergence Exponent (`alpha_unit`) vs. `exact_weight_frac`:** Follows the partition-width hierarchy `2x25Q (0.466) -> 3x19Q (0.366) -> 4x23Q (0.351) -> 4x14Q (0.244) -> 6x16Q (0.230)`:
+  - `pooled_pmax_ge_50` (mixed `p_max = 50/200`): `slope = +0.6432`, `R^2 = 0.7678`.
+  - Strictly matched `p <= 50` window (Unified Report Fig. 9): `slope = +0.466`, `R^2 = 0.895`.
+- **Stage D2 VRAM Guardrail Verified (40.0 GiB A100):** `93Q 3x31Q` (`req = 40.00 GiB > 0.80 * 40.00 GiB`) was cleanly skipped (`skipped_vram`), while all 8 remaining wide-patch tasks finished in `1,238.33 s`.
+- **Reproducibility Caveats:** In `stage_d4_decision_matrix.json`, `best_4x23_deep_r_shots = 0.93431` reflects the `15 <= p <= 30` filter against `30-30-30-2Q p=5` rather than the Stage D5 `p=200` peak (`r_fac = 0.9884`). Two-point Stage D5 decoupled rows (`n_points = 2`, `fit_ok = False`, e.g. `56Q 3x19Q` `0.9371 -> 0.9337`) are excluded from all valid regressions.
 
 ---
 
