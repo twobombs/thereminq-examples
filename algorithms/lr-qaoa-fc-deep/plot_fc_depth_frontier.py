@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -54,6 +55,7 @@ GEOM_COLORS = {
     "4x23Q": "#34d399",
     "29-29-29-5Q": "#fbbf24",
     "30-30-30-2Q": "#f472b6",
+    "3x31Q": "#c084fc",
     "h2": "#ec4899",
     "helios": "#fb7185",
     "d1b_015": "#a78bfa",
@@ -75,6 +77,7 @@ VRAM_LABEL_BY_GEOM: dict[str, str] = {
     "4x23Q": "GPU 256 MiB",
     "29-29-29-5Q": "GPU 12 GiB",
     "30-30-30-2Q": "QPager 24 GiB",
+    "3x31Q": "QPager 40 GiB",
     "2x25Q": "GPU 0.4 GiB",
 }
 
@@ -242,6 +245,7 @@ def fit_power_law_saturation(ps: Sequence[float], rs: Sequence[float]) -> dict[s
             "r2": float("nan"),
             "n_points": n_pts,
             "fit_ok": False,
+            "r_sat_pinned": False,
         }
 
     r_max = float(np.max(r_arr))
@@ -275,10 +279,10 @@ def fit_power_law_saturation(ps: Sequence[float], rs: Sequence[float]) -> dict[s
             best_sse = sse
             best_params = (r_sat_cand, a_cand, float(alpha))
 
-    # Polish with scipy.optimize.curve_fit when available.
+    # Polish with scipy.optimize.curve_fit when available (suppress expected bound-pinning warning).
     r_sat, a_val, alpha_val = best_params
     try:
-        from scipy.optimize import curve_fit  # noqa: PLC0415
+        from scipy.optimize import OptimizeWarning, curve_fit  # noqa: PLC0415
 
         def _model(p_v: np.ndarray, rs_p: float, a_p: float, al_p: float) -> np.ndarray:
             return rs_p - a_p * np.power(p_v, -al_p)
@@ -286,14 +290,16 @@ def fit_power_law_saturation(ps: Sequence[float], rs: Sequence[float]) -> dict[s
         a_init = max(1e-6, float(a_val))
         a_upper = max(10.0, 5.0 * a_init)
         p0 = [float(np.clip(r_sat, r_lo, r_hi)), a_init, float(np.clip(alpha_val, 0.05, 5.0))]
-        popt, _pcov = curve_fit(
-            _model,
-            p_arr,
-            r_arr,
-            p0=p0,
-            bounds=([r_lo, 1e-9, 0.05], [r_hi, a_upper, 5.0]),
-            maxfev=10000,
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", OptimizeWarning)
+            popt, _pcov = curve_fit(
+                _model,
+                p_arr,
+                r_arr,
+                p0=p0,
+                bounds=([r_lo, 1e-9, 0.05], [r_hi, a_upper, 5.0]),
+                maxfev=10000,
+            )
         r_sat, a_val, alpha_val = float(popt[0]), float(popt[1]), float(popt[2])
     except Exception:
         pass
@@ -305,6 +311,7 @@ def fit_power_law_saturation(ps: Sequence[float], rs: Sequence[float]) -> dict[s
     sst = float(np.sum((r_arr - np.mean(r_arr)) ** 2))
     r2 = 1.0 - (sse / sst) if sst > 1e-18 else 0.0
     fit_ok = bool(np.isfinite(r_sat) and np.isfinite(a_val) and np.isfinite(alpha_val) and a_val > 0.0)
+    r_sat_pinned = bool(fit_ok and r_sat >= 1.0 - 1e-4)
     return {
         "r_sat": round(float(r_sat), 6),
         "A": round(float(a_val), 6),
@@ -313,7 +320,89 @@ def fit_power_law_saturation(ps: Sequence[float], rs: Sequence[float]) -> dict[s
         "r2": round(float(r2), 6),
         "n_points": n_pts,
         "fit_ok": fit_ok,
+        "r_sat_pinned": r_sat_pinned,
     }
+
+
+def fit_fixed_rsat_power_law(
+    ps: Sequence[float],
+    rs: Sequence[float],
+    r_sat_fixed: float = 1.0,
+) -> dict[str, Any]:
+    """Fit r_fac(p) = r_sat_fixed - A_unit * p^(-alpha_unit) via log-linear OLS + bounded polish."""
+    p_arr = np.asarray(ps, dtype=np.float64)
+    r_arr = np.asarray(rs, dtype=np.float64)
+    gap = float(r_sat_fixed) - r_arr
+    mask = np.isfinite(p_arr) & np.isfinite(gap) & (p_arr > 0.0) & (gap > 1e-12)
+    p_arr = p_arr[mask]
+    r_arr = r_arr[mask]
+    gap = gap[mask]
+    n_pts = int(p_arr.size)
+
+    if n_pts < 2:
+        return {
+            "A_unit": float("nan"),
+            "alpha_unit": float("nan"),
+            "rmse_unit": float("nan"),
+            "r2_unit": float("nan"),
+        }
+
+    # Log-linear OLS: log(r_sat_fixed - r) = log(A_unit) - alpha_unit * log(p)
+    lx = np.log(p_arr)
+    ly = np.log(gap)
+    xm, ym = float(np.mean(lx)), float(np.mean(ly))
+    denom = float(np.sum((lx - xm) ** 2))
+    if denom <= 1e-18:
+        return {
+            "A_unit": float("nan"),
+            "alpha_unit": float("nan"),
+            "rmse_unit": float("nan"),
+            "r2_unit": float("nan"),
+        }
+    slope = float(np.sum((lx - xm) * (ly - ym)) / denom)
+    intercept = ym - slope * xm
+    alpha_u = float(np.clip(-slope, 0.05, 5.0))
+    a_u = float(max(1e-9, math.exp(intercept)))
+
+    try:
+        from scipy.optimize import OptimizeWarning, curve_fit  # noqa: PLC0415
+
+        def _model_u(p_v: np.ndarray, a_p: float, al_p: float) -> np.ndarray:
+            return float(r_sat_fixed) - a_p * np.power(p_v, -al_p)
+
+        a_upper = max(10.0, 5.0 * a_u)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", OptimizeWarning)
+            popt, _pcov = curve_fit(
+                _model_u,
+                p_arr,
+                r_arr,
+                p0=[a_u, alpha_u],
+                bounds=([1e-9, 0.05], [a_upper, 5.0]),
+                maxfev=5000,
+            )
+        a_u, alpha_u = float(popt[0]), float(popt[1])
+    except Exception:
+        pass
+
+    pred = float(r_sat_fixed) - a_u * np.power(p_arr, -alpha_u)
+    sse = float(np.sum((r_arr - pred) ** 2))
+    rmse = math.sqrt(sse / float(n_pts))
+    sst = float(np.sum((r_arr - np.mean(r_arr)) ** 2))
+    r2 = 1.0 - (sse / sst) if sst > 1e-18 else 0.0
+    return {
+        "A_unit": round(float(a_u), 6),
+        "alpha_unit": round(float(alpha_u), 6),
+        "rmse_unit": round(float(rmse), 6),
+        "r2_unit": round(float(r2), 6),
+    }
+
+
+def _positive_gamma_mask(df: pd.DataFrame) -> pd.Series:
+    """Return boolean mask keeping only positive-ramp (gamma_sign > 0) rows."""
+    if "gamma_sign" not in df.columns:
+        return pd.Series(True, index=df.index)
+    return df["gamma_sign"].fillna(1.0).astype(float) > 0.0
 
 
 def _linear_reg(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float, float]:
@@ -329,6 +418,26 @@ def _linear_reg(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float,
     sst = float(np.sum((y - ym) ** 2))
     r2 = 1.0 - (sse / sst) if sst > 1e-18 else 0.0
     return slope, intercept, r2
+
+
+def _reg_dict(grp: pd.DataFrame, y_col: str) -> dict[str, Any]:
+    sub = grp[np.isfinite(grp["exact_weight_frac"]) & np.isfinite(grp[y_col])]
+    n_g = int(len(sub))
+    if n_g < 2:
+        return {"n_geoms": n_g, "status": "insufficient_points", "slope": None, "intercept": None, "r2": None}
+    y_vals = sub[y_col].astype(float).tolist()
+    if y_col == "r_sat" and float(np.var(y_vals)) <= 1e-10:
+        mean_y = float(np.mean(y_vals))
+        status = "pinned_at_1.0" if mean_y >= 1.0 - 1e-4 else "constant"
+        return {"n_geoms": n_g, "status": status, "slope": None, "intercept": None, "r2": None}
+    sl, ic, r2 = _linear_reg(sub["exact_weight_frac"].astype(float).tolist(), y_vals)
+    return {
+        "n_geoms": n_g,
+        "status": "ok" if np.isfinite(sl) else "degenerate",
+        "slope": round(sl, 6) if np.isfinite(sl) else None,
+        "intercept": round(ic, 6) if np.isfinite(ic) else None,
+        "r2": round(r2, 6) if np.isfinite(r2) else None,
+    }
 
 
 def load_and_merge_frontier_df(
@@ -357,10 +466,12 @@ def load_and_merge_frontier_df(
             df = pd.concat([df, sh_df], ignore_index=True)
 
     if include_shallow_anchors:
+        pos_mask = _positive_gamma_mask(df)
         existing_keys: set[tuple[int, str, int, str]] = set()
-        for _, r in df.iterrows():
+        for idx, r in df.iterrows():
             if (
-                r.get("status") == "ok"
+                bool(pos_mask.loc[idx])
+                and r.get("status") == "ok"
                 and str(r.get("mode", "")) == "fc_loom_fwd"
                 and abs(float(r.get("delta", 0.20) or 0.20) - 0.20) < 1e-6
                 and abs(float(r.get("lambda_loom", 1.0) or 1.0) - 1.0) < 1e-6
@@ -377,18 +488,25 @@ def load_and_merge_frontier_df(
     return df
 
 
-def compute_asymptotic_fits(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Fit power-law saturation r_fac(p) = r_sat(K) - A*p^(-alpha) per (nq, geometry_label)."""
+def compute_asymptotic_fits(
+    df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Fit power-law saturation separately for Ghost Loom (lam=1) and decoupled (lam=0)."""
     sub = df[
         (df["status"] == "ok")
+        & _positive_gamma_mask(df)
         & (df["mode"] == "fc_loom_fwd")
         & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
-        & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
         & (df["nq"].astype(int) >= 20)
     ].copy()
     # Keep default ramp slope per width (0.30 for 20Q, 0.20 for >= 50Q).
     if not sub.empty:
-        keep_mask = (
+        sub["lam_key"] = np.where(
+            np.abs(sub["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9,
+            1.0,
+            np.where(np.abs(sub["lambda_loom"].fillna(1.0).astype(float)) < 1e-9, 0.0, np.nan),
+        )
+        keep_mask = np.isfinite(sub["lam_key"]) & (
             ((sub["nq"].astype(int) == 20) & (np.abs(sub["delta"].astype(float) - 0.30) < 1e-6))
             | ((sub["nq"].astype(int) >= 50) & (np.abs(sub["delta"].astype(float) - 0.20) < 1e-6))
         )
@@ -396,46 +514,64 @@ def compute_asymptotic_fits(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, A
 
     fit_rows: list[dict[str, Any]] = []
     if not sub.empty:
-        for (nq, geom), grp in sub.groupby(["nq", "geometry_label"], sort=True):
+        for (nq, geom, lam_v), grp in sub.groupby(["nq", "geometry_label", "lam_key"], sort=True):
+            # Prefer default anchor rows if multiple anchors exist (e.g. D3-Anchor).
+            if "stage" in grp.columns:
+                non_anc = grp[grp["stage"] != "D3-Anchor"]
+                if not non_anc.empty:
+                    grp = non_anc
             grp_s = grp.sort_values("p").drop_duplicates(subset=["p"], keep="first")
             ps = grp_s["p"].astype(float).tolist()
             rs = grp_s["r_factorized"].astype(float).tolist()
             fit = fit_power_law_saturation(ps, rs)
+            ufit = fit_fixed_rsat_power_law(ps, rs, r_sat_fixed=1.0)
             ewf = grp_s["exact_weight_frac"].dropna()
             ewf_val = float(ewf.iloc[0]) if not ewf.empty else float("nan")
             best_idx = int(np.argmax(rs))
+            regime = "loom" if abs(float(lam_v) - 1.0) < 1e-9 else "decoupled"
             fit_rows.append(
                 {
                     "nq": int(nq),
                     "geometry_label": str(geom),
+                    "regime": regime,
+                    "lambda_loom": float(lam_v),
                     "exact_weight_frac": round(ewf_val, 6) if np.isfinite(ewf_val) else float("nan"),
                     "p_min": int(min(ps)),
                     "p_max": int(max(ps)),
                     "p_best": int(ps[best_idx]),
                     "r_fac_max": round(float(rs[best_idx]), 6),
                     **fit,
+                    **ufit,
                 }
             )
 
     fits_df = pd.DataFrame(fit_rows)
-    reg_summary: dict[str, Any] = {}
+    rsat_reg: dict[str, Any] = {}
+    alpha_reg: dict[str, Any] = {}
     if not fits_df.empty:
-        valid = fits_df[fits_df["fit_ok"] & np.isfinite(fits_df["exact_weight_frac"])]
-        for label, grp in list(valid.groupby("nq")) + [("pooled", valid)]:
-            sl, ic, r2 = _linear_reg(grp["exact_weight_frac"].tolist(), grp["r_sat"].tolist())
-            key = f"{label}Q" if isinstance(label, (int, np.integer)) else str(label)
-            reg_summary[key] = {
-                "n_geoms": int(len(grp)),
-                "slope": round(sl, 6) if np.isfinite(sl) else None,
-                "intercept": round(ic, 6) if np.isfinite(ic) else None,
-                "r2": round(r2, 6) if np.isfinite(r2) else None,
-            }
-        # Attach pooled regression values to CSV rows for convenient inspection.
-        pooled = reg_summary.get("pooled", {})
-        fits_df["reg_pooled_slope"] = pooled.get("slope")
-        fits_df["reg_pooled_intercept"] = pooled.get("intercept")
-        fits_df["reg_pooled_r2"] = pooled.get("r2")
-    return fits_df, reg_summary
+        fits_df = fits_df.sort_values(["regime", "nq", "geometry_label"]).reset_index(drop=True)
+        for regime in ("loom", "decoupled"):
+            rsub = fits_df[(fits_df["regime"] == regime) & fits_df["fit_ok"]]
+            r_dict: dict[str, Any] = {}
+            a_dict: dict[str, Any] = {}
+            if not rsub.empty:
+                for label, grp in list(rsub.groupby("nq")) + [
+                    ("pooled", rsub),
+                    ("pooled_pmax_ge_50", rsub[rsub["p_max"].astype(int) >= 50]),
+                ]:
+                    key = f"{label}Q" if isinstance(label, (int, np.integer)) else str(label)
+                    r_dict[key] = _reg_dict(grp, "r_sat")
+                    a_dict[key] = _reg_dict(grp, "alpha_unit")
+            rsat_reg[regime] = r_dict
+            alpha_reg[regime] = a_dict
+
+        # Attach concise summary columns for easy CSV inspection.
+        loom_rsat_pool = rsat_reg.get("loom", {}).get("pooled", {})
+        loom_alpha_pool = alpha_reg.get("loom", {}).get("pooled", {})
+        fits_df["reg_rsat_status"] = loom_rsat_pool.get("status")
+        fits_df["reg_alpha_unit_pooled_slope"] = loom_alpha_pool.get("slope")
+        fits_df["reg_alpha_unit_pooled_r2"] = loom_alpha_pool.get("r2")
+    return fits_df, rsat_reg, alpha_reg
 
 
 def plot_fig_d1_depth_frontier(
@@ -451,60 +587,92 @@ def plot_fig_d1_depth_frontier(
     fit_lookup = {}
     if not fits_df.empty:
         for _, r in fits_df.iterrows():
-            fit_lookup[(int(r["nq"]), str(r["geometry_label"]))] = r
+            if r.get("regime", "loom") == "loom":
+                fit_lookup[(int(r["nq"]), str(r["geometry_label"]))] = r
 
+    pos_mask = _positive_gamma_mask(df)
+    p_max_seen = 50
     for col, nq in enumerate(widths):
         ax_top = axes[0, col]
         ax_bot = axes[1, col]
-        sub = df[
+        base = df[
             (df["status"] == "ok")
+            & pos_mask
             & (df["mode"] == "fc_loom_fwd")
             & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
-            & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
             & (np.abs(df["delta"].fillna(0.20).astype(float) - 0.20) < 1e-6)
             & (df["nq"].astype(int) == nq)
         ]
+        if "stage" in base.columns:
+            non_anc = base[base["stage"] != "D3-Anchor"]
+            if not non_anc.empty:
+                base = non_anc
+        sub = base[np.abs(base["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9]
+        dec_sub = base[np.abs(base["lambda_loom"].fillna(1.0).astype(float)) < 1e-9]
         qpu = QPU_ANCHORS.get(nq)
         if sub.empty:
             ax_top.text(0.5, 0.5, f"No {nq}Q data", ha="center", va="center", color=MUTED_COLOR, transform=ax_top.transAxes)
             ax_bot.text(0.5, 0.5, f"No {nq}Q data", ha="center", va="center", color=MUTED_COLOR, transform=ax_bot.transAxes)
         else:
+            p_max_seen = max(p_max_seen, int(sub["p"].max()))
             for geom, grp in sub.groupby("geometry_label", sort=True):
                 grp_s = grp.sort_values("p").drop_duplicates(subset=["p"], keep="first")
                 color = GEOM_COLORS.get(str(geom), "#cbd5e1")
                 ps = grp_s["p"].astype(float).to_numpy()
                 r_sh = grp_s["r_shots"].astype(float).to_numpy()
                 r_fa = grp_s["r_factorized"].astype(float).to_numpy()
-                ax_top.plot(ps, r_sh, "-o", color=color, linewidth=1.9, markersize=4.5, label=f"{geom} r_shots")
-                ax_top.plot(ps, r_fa, ":", color=color, linewidth=1.1, alpha=0.75)
 
                 frow = fit_lookup.get((nq, str(geom)))
+                lbl = f"{geom} r_shots"
                 if frow is not None and bool(frow.get("fit_ok")):
-                    r_sat = float(frow["r_sat"])
-                    ax_top.axhline(r_sat, linestyle="--", color=color, linewidth=0.9, alpha=0.55)
+                    if bool(frow.get("r_sat_pinned")):
+                        au = frow.get("alpha_unit")
+                        if au is not None and np.isfinite(au):
+                            lbl += f" (a1={float(au):.2f})"
+                    else:
+                        ax_top.axhline(float(frow["r_sat"]), linestyle="--", color=color, linewidth=0.9, alpha=0.55)
+                ax_top.plot(ps, r_sh, "-o", color=color, linewidth=1.9, markersize=4.5, label=lbl)
+                ax_top.plot(ps, r_fa, ":", color=color, linewidth=1.1, alpha=0.75)
 
                 if "r_eff_matched_qpu_shots" in grp_s.columns:
                     reff_q = grp_s["r_eff_matched_qpu_shots"].astype(float).to_numpy()
                     ax_bot.plot(ps, reff_q, "-s", color=color, linewidth=1.8, markersize=4.2, label=f"{geom}")
 
+            # Overlay decoupled (lam=0) curves as thin dashed reference lines to show saturation contrast.
+            if not dec_sub.empty:
+                for geom, dgrp in dec_sub.groupby("geometry_label", sort=True):
+                    if str(geom) not in ("4x14Q", "6x16Q", "3x19Q", "4x23Q"):
+                        continue
+                    ds = dgrp.sort_values("p").drop_duplicates(subset=["p"], keep="first")
+                    color = GEOM_COLORS.get(str(geom), "#94a3b8")
+                    ax_top.plot(
+                        ds["p"].astype(float).to_numpy(),
+                        ds["r_factorized"].astype(float).to_numpy(),
+                        "--",
+                        color=color,
+                        linewidth=1.1,
+                        alpha=0.55,
+                        label=f"{geom} lam=0",
+                    )
+
         if qpu is not None:
-            ax_top.axhline(qpu["r"], color=GEOM_COLORS["h2" if nq < 93 else "helios"], linestyle="--", linewidth=1.2, alpha=0.8)
-            ax_top.scatter([qpu["p"]], [qpu["r"]], marker="*", s=120, color=GEOM_COLORS["h2" if nq < 93 else "helios"], zorder=6, label=qpu["name"])
-            ax_bot.axhline(qpu["r_eff_qpu"], color=GEOM_COLORS["h2" if nq < 93 else "helios"], linestyle="--", linewidth=1.2, alpha=0.8)
-            ax_bot.scatter([qpu["p"]], [qpu["r_eff_qpu"]], marker="*", s=120, color=GEOM_COLORS["h2" if nq < 93 else "helios"], zorder=6, label=qpu["name"])
-            # Mark depth-matched regime (p <= 3 or 50Q p <= 4) vs best-depth frontier.
+            qc = GEOM_COLORS["h2" if nq < 93 else "helios"]
+            ax_top.axhline(qpu["r"], color=qc, linestyle="--", linewidth=1.2, alpha=0.8)
+            ax_top.scatter([qpu["p"]], [qpu["r"]], marker="*", s=120, color=qc, zorder=6, label=qpu["name"])
+            ax_bot.axhline(qpu["r_eff_qpu"], color=qc, linestyle="--", linewidth=1.2, alpha=0.8)
+            ax_bot.scatter([qpu["p"]], [qpu["r_eff_qpu"]], marker="*", s=120, color=qc, zorder=6, label=qpu["name"])
             dm_hi = 4.2 if nq == 50 else 3.4
             ax_bot.axvspan(0.0, dm_hi, color="#334155", alpha=0.28, label="Depth-matched")
 
         ax_top.set_title(f"{nq}Q FC (Delta=0.20) -- Approximation Ratio r")
         ax_top.set_ylabel("Approximation Ratio r")
-        ax_top.legend(loc="lower right", fontsize=7.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+        ax_top.legend(loc="lower right", fontsize=6.6, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
         ax_bot.set_title(f"{nq}Q FC -- Shot-Matched r_eff,qpu")
         ax_bot.set_xlabel("LR-QAOA Depth p")
         ax_bot.set_ylabel("r_eff (QPU-Matched Shots)")
-        ax_bot.legend(loc="upper left", fontsize=7.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+        ax_bot.legend(loc="upper left", fontsize=6.8, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
-    fig.suptitle("Fig D1: Deep-Circuit LR-QAOA Frontier (p = 3 -> 50) & Fitted r_sat(K) Asymptotes", color=TEXT_COLOR, fontsize=12.5, y=0.99)
+    fig.suptitle(f"Fig D1: Deep-Circuit LR-QAOA Frontier (p = 3 -> {p_max_seen}) -- Ghost Loom vs. Decoupled", color=TEXT_COLOR, fontsize=12.5, y=0.99)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     return _save_fig(fig, out_path)
 
@@ -517,12 +685,18 @@ def plot_fig_d2_loom_dynamics_aliasing(
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.6, 5.4))
     _apply_dark_style(fig, [ax_l, ax_r])
 
+    pos_mask = _positive_gamma_mask(df)
     fwd = df[
         (df["status"] == "ok")
+        & pos_mask
         & (df["mode"] == "fc_loom_fwd")
         & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
         & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
     ]
+    if "stage" in fwd.columns:
+        non_anc = fwd[fwd["stage"] != "D3-Anchor"]
+        if not non_anc.empty:
+            fwd = non_anc
 
     # Left panel: theta_seam_max vs p (plus Branch D1-B curves).
     if "theta_seam_max" in fwd.columns:
@@ -534,7 +708,6 @@ def plot_fig_d2_loom_dynamics_aliasing(
                 continue
             color = GEOM_COLORS.get(str(geom), "#cbd5e1")
             ax_l.plot(grp_s["p"].astype(float), th, "-o", color=color, linewidth=1.7, markersize=4.2, label=f"{nq}Q {geom} (d=0.20)")
-        # Branch D1-B reduced-slope overlays.
         for d_val, c_key in ((0.15, "d1b_015"), (0.10, "d1b_010")):
             bsub = fwd[np.abs(fwd["delta"].astype(float) - d_val) < 1e-6]
             for (nq, geom), grp in bsub.groupby(["nq", "geometry_label"], sort=True):
@@ -554,24 +727,36 @@ def plot_fig_d2_loom_dynamics_aliasing(
     ax_l.set_title("Peak Seam Phase Angle theta_seam^max(p)")
     ax_l.set_xlabel("LR-QAOA Depth p")
     ax_l.set_ylabel("theta_seam^max (radians)")
-    ax_l.legend(loc="upper left", fontsize=7.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+    ax_l.legend(loc="upper left", fontsize=6.8, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
     # Right panel: cross-patch loom_lift(p) = r_fac(lam=1) - r_fac(lam=0).
     base = df[
         (df["status"] == "ok")
+        & pos_mask
         & (df["mode"] == "fc_loom_fwd")
         & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
         & (np.abs(df["delta"].fillna(0.20).astype(float) - 0.20) < 1e-6)
     ]
+    if "stage" in base.columns:
+        non_anc_b = base[base["stage"] != "D3-Anchor"]
+        if not non_anc_b.empty:
+            base = non_anc_b
     seq_df = df[
         (df["status"] == "ok")
+        & pos_mask
         & (df["mode"] == "fc_loom_fwd")
         & (df["partition_method"] == "sequential")
         & (np.abs(df["delta"].fillna(0.20).astype(float) - 0.20) < 1e-6)
         & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
     ]
     plotted_any = False
-    for nq, geom, color in ((56, "4x14Q", "#34d399"), (93, "6x16Q", "#38bdf8")):
+    lift_specs = (
+        (56, "4x14Q", "#94a3b8", "-o"),
+        (56, "3x19Q", "#34d399", "-s"),
+        (93, "6x16Q", "#38bdf8", "-o"),
+        (93, "4x23Q", "#fbbf24", "-s"),
+    )
+    for nq, geom, color, fmt in lift_specs:
         g_l1 = base[(base["nq"].astype(int) == nq) & (base["geometry_label"] == geom) & (np.abs(base["lambda_loom"].astype(float) - 1.0) < 1e-9)]
         g_l0 = base[(base["nq"].astype(int) == nq) & (base["geometry_label"] == geom) & (np.abs(base["lambda_loom"].astype(float)) < 1e-9)]
         if g_l1.empty or g_l0.empty:
@@ -582,9 +767,8 @@ def plot_fig_d2_loom_dynamics_aliasing(
         if not common_p:
             continue
         lifts = [float(m1.loc[p] - m0.loc[p]) for p in common_p]
-        ax_r.plot(common_p, lifts, "-o", color=color, linewidth=2.0, markersize=5.0, label=f"{nq}Q {geom} loom_lift")
+        ax_r.plot(common_p, lifts, fmt, color=color, linewidth=1.9, markersize=4.6, label=f"{nq}Q {geom} loom_lift")
         plotted_any = True
-        # Annotate kl_lift vs loom_lift at p in {15, 50} if sequential data exists.
         sq = seq_df[(seq_df["nq"].astype(int) == nq) & (seq_df["geometry_label"] == geom)]
         if not sq.empty:
             msq = sq.sort_values("p").drop_duplicates(subset=["p"], keep="first").set_index("p")["r_factorized"].astype(float)
@@ -608,7 +792,7 @@ def plot_fig_d2_loom_dynamics_aliasing(
     ax_r.set_title("Cross-Patch Ghost Loom Lift: r_fac(lam=1) - r_fac(lam=0)")
     ax_r.set_xlabel("LR-QAOA Depth p")
     ax_r.set_ylabel("loom_lift (delta r_fac)")
-    ax_r.legend(loc="upper left", fontsize=8.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+    ax_r.legend(loc="upper left", fontsize=7.6, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
     fig.suptitle("Fig D2: Deep-Circuit Ghost Loom Dynamics & Phase-Aliasing Audit", color=TEXT_COLOR, fontsize=12.5, y=0.99)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
@@ -635,15 +819,21 @@ def plot_fig_d3_pareto_depth_vs_vram(
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.4))
     _apply_dark_style(fig, list(axes))
 
+    pos_mask = _positive_gamma_mask(df)
     for ax, nq in zip(axes, (56, 93)):
         sub = df[
             (df["status"] == "ok")
+            & pos_mask
             & (df["mode"] == "fc_loom_fwd")
             & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
             & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
             & (np.abs(df["delta"].fillna(0.20).astype(float) - 0.20) < 1e-6)
             & (df["nq"].astype(int) == nq)
         ]
+        if "stage" in sub.columns:
+            non_anc = sub[sub["stage"] != "D3-Anchor"]
+            if not non_anc.empty:
+                sub = non_anc
         if sub.empty:
             ax.text(0.5, 0.5, f"No {nq}Q data", ha="center", va="center", color=MUTED_COLOR, transform=ax.transAxes)
             continue
@@ -659,7 +849,7 @@ def plot_fig_d3_pareto_depth_vs_vram(
             vram_tag = VRAM_LABEL_BY_GEOM.get(str(geom), "")
             ax.plot(ts, rs, "-o", color=color, linewidth=1.7, markersize=5.0, label=f"{geom} ({vram_tag})")
             for t_v, r_v, p_v in zip(ts, rs, ps):
-                ax.annotate(f"p={p_v}", xy=(t_v, r_v), xytext=(3, 4), textcoords="offset points", fontsize=6.8, color=TEXT_COLOR)
+                ax.annotate(f"p={p_v}", xy=(t_v, r_v), xytext=(3, 4), textcoords="offset points", fontsize=6.6, color=TEXT_COLOR)
                 all_t.append(float(t_v))
                 all_r.append(float(r_v))
 
@@ -676,7 +866,7 @@ def plot_fig_d3_pareto_depth_vs_vram(
         ax.set_title(f"{nq}Q FC: Depth Scaling vs. VRAM Widening")
         ax.set_xlabel("Wall Time (s, log scale)")
         ax.set_ylabel("Sampled Approximation Ratio r_shots")
-        ax.legend(loc="lower right", fontsize=7.2, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+        ax.legend(loc="lower right", fontsize=7.0, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
     fig.suptitle("Fig D3: Volumetric Depth-vs-VRAM Log-Time Pareto Frontier", color=TEXT_COLOR, fontsize=12.5, y=0.99)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
@@ -687,23 +877,23 @@ def evaluate_decision_matrix(
     df: pd.DataFrame,
     fits_df: pd.DataFrame,
 ) -> dict[str, Any]:
-    """Evaluate the 4 Page-5 Decision Matrix outcomes from Stage D1/D2 data."""
+    """Evaluate the 4 Page-5 Decision Matrix outcomes from Stage D1/D2/D5 data."""
     out: dict[str, Any] = {}
+    pos_mask = _positive_gamma_mask(df)
     fwd = df[
         (df["status"] == "ok")
+        & pos_mask
         & (df["mode"] == "fc_loom_fwd")
         & (df["partition_method"].fillna("max_weight_kl") == "max_weight_kl")
         & (np.abs(df["lambda_loom"].fillna(1.0).astype(float) - 1.0) < 1e-9)
         & (np.abs(df["delta"].fillna(0.20).astype(float) - 0.20) < 1e-6)
     ]
 
-    # 1. Smooth saturation vs 2. Aliasing dip.
     max_theta = float(fwd["theta_seam_max"].max()) if ("theta_seam_max" in fwd.columns and not fwd.empty) else 0.0
     aliasing_hit = bool(max_theta >= math.pi)
     out["max_theta_seam_max"] = round(max_theta, 6)
     out["aliasing_detected"] = aliasing_hit
 
-    # 3. Commodity 4x23Q (p=15..30) vs 30-30-30-2Q (p=5).
     c93_4x23 = fwd[(fwd["nq"].astype(int) == 93) & (fwd["geometry_label"] == "4x23Q") & (fwd["p"].astype(int).isin([15, 20, 30]))]
     c93_30p5 = fwd[(fwd["nq"].astype(int) == 93) & (fwd["geometry_label"] == "30-30-30-2Q") & (fwd["p"].astype(int) == 5)]
     if not c93_4x23.empty and not c93_30p5.empty:
@@ -715,9 +905,9 @@ def evaluate_decision_matrix(
     else:
         out["commodity_4x23_beats_30q_p5"] = None
 
-    # 4. loom_lift growth from p=5 to deep p=30 on 56Q 4x14Q.
     sub56 = df[
         (df["status"] == "ok")
+        & pos_mask
         & (df["mode"] == "fc_loom_fwd")
         & (df["nq"].astype(int) == 56)
         & (df["geometry_label"] == "4x14Q")
@@ -731,13 +921,12 @@ def evaluate_decision_matrix(
         if not l1.empty and not l0.empty:
             lifts[p_chk] = round(float(l1["r_factorized"].iloc[0] - l0["r_factorized"].iloc[0]), 6)
     out["loom_lift_by_p_56q_4x14"] = lifts
-    if 5 in lifts and 30 in lifts:
-        out["loom_lift_widens_p5_to_p30"] = bool(lifts[30] > lifts[5])
-    else:
-        out["loom_lift_widens_p5_to_p30"] = None
+    out["loom_lift_widens_p5_to_p30"] = bool(lifts[30] > lifts[5]) if (5 in lifts and 30 in lifts) else None
 
     out["n_fit_geometries"] = int(len(fits_df))
     out["n_fit_ok"] = int(fits_df["fit_ok"].sum()) if (not fits_df.empty and "fit_ok" in fits_df.columns) else 0
+    if not fits_df.empty and "r_sat_pinned" in fits_df.columns:
+        out["n_fit_rsat_pinned"] = int(fits_df["r_sat_pinned"].sum())
     return out
 
 
@@ -757,7 +946,7 @@ def run_stage_d4_analysis(
         shallow_parquet=shallow_parquet,
         include_shallow_anchors=include_shallow_anchors,
     )
-    fits_df, reg_summary = compute_asymptotic_fits(df)
+    fits_df, rsat_reg, alpha_reg = compute_asymptotic_fits(df)
     fits_csv = dest_dir / "stage_d4_asymptotic_fits.csv"
     fits_df.to_csv(fits_csv, index=False)
 
@@ -766,24 +955,30 @@ def run_stage_d4_analysis(
     f3 = plot_fig_d3_pareto_depth_vs_vram(df, dest_dir / "fig_d3_pareto_depth_vs_vram.png")
 
     dm = evaluate_decision_matrix(df, fits_df)
-    dm["rsat_vs_exact_weight_regression"] = reg_summary
+    dm["rsat_vs_exact_weight_regression"] = rsat_reg
+    dm["alpha_vs_exact_weight_regression"] = alpha_reg
     dm_path = dest_dir / "stage_d4_decision_matrix.json"
     dm_path.write_text(json.dumps(dm, indent=2), encoding="utf-8")
 
-    print(f"[Stage D4] Saved fits CSV : {fits_csv} ({len(fits_df)} geometry rows)")
+    print(f"[Stage D4] Saved fits CSV : {fits_csv} ({len(fits_df)} geometry-regime rows)")
     print(f"[Stage D4] Saved matrix   : {dm_path}")
     print(f"[Stage D4] Saved Fig D1   : {f1}")
     print(f"[Stage D4] Saved Fig D2   : {f2}")
     print(f"[Stage D4] Saved Fig D3   : {f3}")
-    print(f"[Stage D4] Regression     : {json.dumps(reg_summary)}")
-    print(f"[Stage D4] Decision Matrix: {json.dumps({k: v for k, v in dm.items() if k != 'rsat_vs_exact_weight_regression'})}")
+    print(f"[Stage D4] r_sat reg      : {json.dumps(rsat_reg)}")
+    print(f"[Stage D4] alpha_unit reg : {json.dumps(alpha_reg)}")
+    print(
+        "[Stage D4] Decision Matrix: "
+        + json.dumps({k: v for k, v in dm.items() if not k.endswith("_regression")})
+    )
     return {
         "fits_csv": str(fits_csv),
         "decision_matrix_json": str(dm_path),
         "fig_d1": str(f1),
         "fig_d2": str(f2),
         "fig_d3": str(f3),
-        "regression": reg_summary,
+        "rsat_regression": rsat_reg,
+        "alpha_regression": alpha_reg,
         "decision_matrix": dm,
     }
 

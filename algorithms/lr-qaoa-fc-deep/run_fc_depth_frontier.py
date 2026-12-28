@@ -15,9 +15,11 @@ Stages:
   - D0: 15Q Deep-Circuit Anti-Cheating Verification (p in {3,5,7,10,15,20,30,50})
   - D1: Fast Depth-Ladder Scout & Attribution Matrix (50Q, 56Q, 93Q) + Gate D1-G
         and automatic Branch D1-B (Delta in {0.15, 0.10}) on aliasing/non-monotonicity
-  - D2: High-VRAM Wide-Patch Frontier (56Q 2x28Q, 93Q 29-29-29-5Q & 30-30-30-2Q)
-  - D3: Deep-Circuit Sanity Controls (56Q 5-anchor at p=15, 20Q QrackBridge p=3,7,15)
-  - D4: Parquet consolidation, power-law r_sat(K) fits, and Figures D1-D3
+  - D2: High-VRAM Wide-Patch Frontier (56Q 2x28Q, 93Q 29-29-29-5Q, 30-30-30-2Q, 3x31Q on 80 GiB)
+  - D3: Deep-Circuit Sanity Controls (56Q 5-anchor at p=15, 20Q QrackBridge p=3,7,15,
+        and deep -gamma negative controls on 56Q 4x14Q & 93Q 6x16Q at p=50)
+  - D5: Ultra-Deep Probe (p in {75,100,150,200} on 56Q 3x19Q, 93Q 4x23Q, 50Q 2x25Q)
+  - D4: Parquet consolidation, decoupled/loom power-law fits + alpha_unit regression, and Figures D1-D3
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ DEFAULT_PARQUET_PATH = DEFAULT_OUTPUT_DIR / "telemetry_fc_depth_frontier.parquet
 DEFAULT_D0_JSON = DEFAULT_OUTPUT_DIR / "stage_d0_gates_15q_deep.json"
 DEFAULT_D1_GATE_JSON = DEFAULT_OUTPUT_DIR / "stage_d1_gate_decision.json"
 DEFAULT_D3_JSON = DEFAULT_OUTPUT_DIR / "stage_d3_controls.json"
+DEFAULT_D5_JSON = DEFAULT_OUTPUT_DIR / "stage_d5_ultra_deep.json"
 
 for _p in (str(DEEP_DIR), str(FC_MODULAR_DIR), str(NATIVE_LRQAOA_DIR)):
     if _p not in sys.path:
@@ -54,13 +57,14 @@ import fc_partition as _fp  # noqa: E402
 import lrqaoa_io as _io  # noqa: E402
 import worker_fc_loom as _wk  # noqa: E402
 
-# Stage depth ladders (Plan Pages 1-4).
+# Stage depth ladders (Plan Pages 1-4 + post-2800b26 Stage D5 ultra-deep probe).
 D0_DEPTHS_FULL: list[int] = [3, 5, 7, 10, 15, 20, 30, 50]
 D0_DEPTHS_SMOKE: list[int] = [3, 5, 7]
 D1_DEPTHS_FULL: list[int] = [3, 5, 7, 10, 15, 20, 30, 50]
 D1_DEPTHS_50Q: list[int] = [3, 4, 5, 10, 15, 20, 30, 50]
 D1_SC_DEPTHS: list[int] = [10, 20, 30, 50]
 D1_SEQ_DEPTHS: list[int] = [15, 50]
+D5_ULTRA_DEPTHS: list[int] = [75, 100, 150, 200]
 BRANCH_D1B_DELTAS: tuple[float, ...] = (0.15, 0.10)
 BRANCH_D1B_DEPTHS: list[int] = [15, 20, 30, 50]
 
@@ -1320,12 +1324,14 @@ def build_stage_d2_specs(
             (56, 2, 28, None, "2x28Q", [7, 10, 15, 20]),
             (93, 4, 29, [29, 29, 29, 5], "29-29-29-5Q", [7, 10, 15]),
             (93, 4, 30, [30, 30, 30, 2], "30-30-30-2Q", [10]),
+            (93, 3, 31, [31, 31, 30], "3x31Q", [3, 5]),
         ]
     else:
         plan = [
             (56, 2, 28, None, "2x28Q", [7, 10, 15, 20, 30, 50]),
             (93, 4, 29, [29, 29, 29, 5], "29-29-29-5Q", [7, 10, 15, 20, 30]),
             (93, 4, 30, [30, 30, 30, 2], "30-30-30-2Q", [10, 15, 20]),
+            (93, 3, 31, [31, 31, 30], "3x31Q", [3, 5, 10]),
         ]
 
     p_caps: dict[int, int] = {}
@@ -1438,16 +1444,38 @@ def build_stage_d3_specs(
                     "t_max": 1,
                 }
             )
+    p_neg = 7 if track == "smoke" else 50
+    # 3. Deep negative control (gamma_sign=-1.0) on 56Q 4x14Q & 93Q 6x16Q CPU.
+    for nq_n, kp_n, mqb_n, geom_n in ((56, 4, 14, "4x14Q"), (93, 6, 16, "6x16Q")):
+        specs.append(
+            {
+                "stage": "D3-NegCtrl",
+                "nq": nq_n,
+                "p": p_neg,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": "cpu",
+                "n_patches": kp_n,
+                "max_patch_qb": mqb_n,
+                "geometry_label": geom_n,
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "gamma_sign": -1.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
     meta = {
         "anchor_p": p_anchor,
         "anchors": [{"label": lbl, "node": int(anc), "w_deg": round(w_degs[int(anc)], 3)} for lbl, anc in anchor_plan],
         "bridge_depths": bridge_depths,
+        "neg_control_p": p_neg,
     }
     return specs, meta
 
 
 def summarize_stage_d3(d3_rows: Sequence[Mapping[str, Any]], meta: Mapping[str, Any]) -> dict[str, Any]:
-    """Summarize 5-anchor spread vs shallow sigma(p=3)=0.00065 and QrackBridge gain."""
+    """Summarize 5-anchor spread, deep QrackBridge gain, and -gamma negative controls."""
     p_anc = int(meta["anchor_p"])
     anc_lam1 = [
         r for r in d3_rows
@@ -1499,18 +1527,298 @@ def summarize_stage_d3(d3_rows: Sequence[Mapping[str, Any]], meta: Mapping[str, 
             entry["gain_b6_minus_b0"] = round(entry["r_fac_b6"] - entry["r_fac_b0"], 6)
         bridge_summary.append(entry)
 
+    neg_rows = [r for r in d3_rows if r.get("stage") == "D3-NegCtrl" and r.get("status") == "ok"]
+    neg_items: list[dict[str, Any]] = []
+    neg_pass = bool(len(neg_rows) > 0)
+    for r in sorted(neg_rows, key=lambda x: int(x.get("nq", 0))):
+        r_eff = float(r["r_eff"]) if r.get("r_eff") is not None else 0.0
+        r_eff_fac = float(r["r_eff_factorized"]) if r.get("r_eff_factorized") is not None else 0.0
+        r_eff_qpu = (
+            float(r["r_eff_matched_qpu_shots"])
+            if r.get("r_eff_matched_qpu_shots") is not None
+            else None
+        )
+        ok_item = (r_eff <= 0.0) and (r_eff_fac <= 0.0) and (r_eff_qpu is None or r_eff_qpu <= 0.0)
+        if not ok_item:
+            neg_pass = False
+        neg_items.append(
+            {
+                "nq": int(r["nq"]),
+                "geometry_label": str(r.get("geometry_label", "")),
+                "p": int(r["p"]),
+                "r_factorized": round(float(r["r_factorized"]), 6) if r.get("r_factorized") is not None else None,
+                "r_shots": round(float(r["r_shots"]), 6) if r.get("r_shots") is not None else None,
+                "r_eff": round(r_eff, 6),
+                "r_eff_factorized": round(r_eff_fac, 6),
+                "r_eff_matched_qpu_shots": round(r_eff_qpu, 6) if r_eff_qpu is not None else None,
+                "pass": bool(ok_item),
+            }
+        )
+
     return {
         "anchor_meta": meta,
         "anchor_sensitivity": anchor_summary,
         "bridge_deep_spot_check": bridge_summary,
+        "deep_neg_control": {
+            "pass": bool(neg_pass),
+            "p": int(meta.get("neg_control_p", 50)),
+            "rows": neg_items,
+        },
+    }
+
+
+def build_stage_d5_specs(
+    track: str,
+    gpu_mode: str,
+    shots: int,
+) -> list[dict[str, Any]]:
+    """Build Stage D5 ultra-deep probe specs (p in {75, 100, 150, 200})."""
+    if track == "smoke":
+        return [
+            {
+                "stage": "D5",
+                "nq": 56,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": "cpu",
+                "n_patches": 4,
+                "max_patch_qb": 14,
+                "geometry_label": "4x14Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+            for p in (10, 15)
+        ]
+
+    specs: list[dict[str, Any]] = []
+    # 56Q 3x19Q: fwd (lam=1) all ultra depths, decoupled (lam=0) and sc (t_max=8) at p={100,200}
+    for p in D5_ULTRA_DEPTHS:
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 56,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": 3,
+                "max_patch_qb": 19,
+                "geometry_label": "3x19Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
+    for p in (100, 200):
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 56,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": 3,
+                "max_patch_qb": 19,
+                "geometry_label": "3x19Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 0.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 56,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_sc",
+                "gpu_mode": gpu_mode,
+                "n_patches": 3,
+                "max_patch_qb": 19,
+                "geometry_label": "3x19Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 8,
+            }
+        )
+
+    # 93Q 4x23Q: fwd (lam=1) all ultra depths, decoupled (lam=0) at {100,200}, sc (t_max=4) at {200} (fast) or {100,200} (full)
+    for p in D5_ULTRA_DEPTHS:
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 93,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": 4,
+                "max_patch_qb": 23,
+                "geometry_label": "4x23Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
+    for p in (100, 200):
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 93,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": 4,
+                "max_patch_qb": 23,
+                "geometry_label": "4x23Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 0.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
+    sc_93_ps = (200,) if track == "fast" else (100, 200)
+    for p in sc_93_ps:
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 93,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_sc",
+                "gpu_mode": gpu_mode,
+                "n_patches": 4,
+                "max_patch_qb": 23,
+                "geometry_label": "4x23Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 4,
+            }
+        )
+
+    # 50Q 2x25Q: fwd (lam=1) all ultra depths
+    for p in D5_ULTRA_DEPTHS:
+        specs.append(
+            {
+                "stage": "D5",
+                "nq": 50,
+                "p": p,
+                "delta": 0.20,
+                "mode": "fc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": 2,
+                "max_patch_qb": 25,
+                "geometry_label": "2x25Q",
+                "partition_method": "max_weight_kl",
+                "lambda_loom": 1.0,
+                "shots": shots,
+                "t_max": 1,
+            }
+        )
+    return specs
+
+
+def summarize_stage_d5(d5_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize ultra-deep monotonicity, seam phase angle, and Mode 2 stability."""
+    ok_rows = [r for r in d5_rows if r.get("status") == "ok" and r.get("r_factorized") is not None]
+    fwd_lam1 = [
+        r for r in ok_rows
+        if r.get("mode") == "fc_loom_fwd" and abs(float(r.get("lambda_loom", 1.0)) - 1.0) < 1e-9
+    ]
+    fwd_lam0 = [
+        r for r in ok_rows
+        if r.get("mode") == "fc_loom_fwd" and abs(float(r.get("lambda_loom", 1.0))) < 1e-9
+    ]
+    sc_rows = [
+        r for r in ok_rows
+        if r.get("mode") == "fc_loom_sc" and abs(float(r.get("lambda_loom", 1.0)) - 1.0) < 1e-9
+    ]
+
+    by_geom: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
+    for r in fwd_lam1:
+        by_geom.setdefault((int(r["nq"]), str(r.get("geometry_label", ""))), []).append(r)
+
+    fwd_lookup: dict[tuple[int, str, int], float] = {
+        (int(r["nq"]), str(r.get("geometry_label", "")), int(r["p"])): float(r["r_factorized"])
+        for r in fwd_lam1
+    }
+    lam0_lookup: dict[tuple[int, str, int], float] = {
+        (int(r["nq"]), str(r.get("geometry_label", "")), int(r["p"])): float(r["r_factorized"])
+        for r in fwd_lam0
+    }
+
+    geoms: dict[str, Any] = {}
+    for (nq, geom), grp in sorted(by_geom.items()):
+        grp_s = sorted(grp, key=lambda x: int(x["p"]))
+        ps = [int(x["p"]) for x in grp_s]
+        rs = [float(x["r_factorized"]) for x in grp_s]
+        r_sh = [float(x["r_shots"]) for x in grp_s if x.get("r_shots") is not None]
+        thetas = [float(x.get("theta_seam_max", 0.0) or 0.0) for x in grp_s]
+        best_i = int(np.argmax(rs))
+        first_dip_p = None
+        for i in range(len(rs) - 1):
+            if rs[i + 1] < rs[i] - MONOTONIC_DROP_TOL:
+                first_dip_p = ps[i + 1]
+                break
+        loom_lifts = {
+            str(p): round(fwd_lookup[(nq, geom, p)] - lam0_lookup[(nq, geom, p)], 6)
+            for p in ps
+            if (nq, geom, p) in lam0_lookup
+        }
+        geoms[f"{nq}Q_{geom}"] = {
+            "nq": nq,
+            "geometry_label": geom,
+            "depths": ps,
+            "p_best": ps[best_i],
+            "r_fac_max": round(rs[best_i], 6),
+            "r_shots_max": round(max(r_sh), 6) if r_sh else None,
+            "max_theta_seam_max": round(max(thetas), 6) if thetas else 0.0,
+            "monotonic_ultra": bool(first_dip_p is None),
+            "first_dip_p": first_dip_p,
+            "loom_lift_by_p": loom_lifts,
+        }
+
+    sc_pairs: list[dict[str, Any]] = []
+    for r in sc_rows:
+        k = (int(r["nq"]), str(r.get("geometry_label", "")), int(r["p"]))
+        if k not in fwd_lookup:
+            continue
+        diff = float(r["r_factorized"]) - fwd_lookup[k]
+        sc_pairs.append(
+            {
+                "nq": k[0],
+                "geometry_label": k[1],
+                "p": k[2],
+                "r_fac_fwd": round(fwd_lookup[k], 6),
+                "r_fac_sc": round(float(r["r_factorized"]), 6),
+                "sc_minus_fwd": round(diff, 6),
+                "theta_seam_max_fwd": round(float(next(x.get("theta_seam_max", 0.0) for x in fwd_lam1 if (int(x["nq"]), str(x.get("geometry_label", "")), int(x["p"])) == k)), 6),
+            }
+        )
+
+    return {
+        "n_ok": len(ok_rows),
+        "geometries": geoms,
+        "sc_vs_fwd_ultra": sc_pairs,
     }
 
 
 def _parse_stages(raw: str) -> list[str]:
     txt = str(raw).strip().upper()
+    # Note: D5 executes before D4 so Parquet and Figures D1-D3 include p=75..200.
+    order = ["D0", "D1", "D2", "D3", "D5", "D4"]
     if txt in {"ALL", ""}:
-        return ["D0", "D1", "D2", "D3", "D4"]
-    order = ["D0", "D1", "D2", "D3", "D4"]
+        return list(order)
     picked = {tok.strip() for tok in txt.split(",") if tok.strip()}
     unknown = picked - set(order)
     if unknown:
@@ -1519,8 +1827,8 @@ def _parse_stages(raw: str) -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Deep-Circuit LR-QAOA Frontier (p=3->50) coordinator")
-    ap.add_argument("--stage", type=str, default="all", help="all or comma-separated D0,D1,D2,D3,D4")
+    ap = argparse.ArgumentParser(description="Deep-Circuit LR-QAOA Frontier (p=3->200) coordinator")
+    ap.add_argument("--stage", type=str, default="all", help="all or comma-separated D0,D1,D2,D3,D5,D4")
     ap.add_argument("--track", choices=["fast", "full", "smoke"], default="fast")
     ap.add_argument("--gpu-mode", choices=["single", "multi", "cpu"], default="single")
     ap.add_argument("--resume", action="store_true", help="Skip already-completed ok rows in JSONL")
@@ -1545,6 +1853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     d0_json = out_dir / "stage_d0_gates_15q_deep.json"
     d1_gate_json = out_dir / "stage_d1_gate_decision.json"
     d3_json = out_dir / "stage_d3_controls.json"
+    d5_json = out_dir / "stage_d5_ultra_deep.json"
 
     if "pyqrack" in sys.modules:
         raise RuntimeError("pyqrack leaked into deep-frontier coordinator sys.modules!")
@@ -1676,6 +1985,43 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"[Stage D3] Bridge 20Q p={br['p']}: B0={br.get('r_fac_b0')} "
                 f"B4={br.get('r_fac_b4')} B6={br.get('r_fac_b6')} "
                 f"gain={br.get('gain_b6_minus_b0')} trunc={br.get('truncations_b6')}",
+                flush=True,
+            )
+        neg_s = d3_summary["deep_neg_control"]
+        print(
+            f"[Stage D3] Deep -gamma control (p={neg_s['p']}): pass={neg_s['pass']} "
+            f"rows={neg_s['rows']}",
+            flush=True,
+        )
+
+    if "D5" in stages:
+        d5_specs = build_stage_d5_specs(track=args.track, gpu_mode=args.gpu_mode, shots=int(args.shots))
+        d5_rows = run_deep_batch(
+            d5_specs,
+            out_jsonl=jsonl_path,
+            dataset_dir=args.dataset_dir,
+            resume=args.resume,
+            workers=args.workers,
+            max_gpu_in_flight=args.max_gpu_in_flight,
+            vram_gib=args.vram_gib,
+            heartbeat_s=args.heartbeat_s,
+            timeout_s=args.timeout_s,
+            progress_label="Stage-D5",
+        )
+        d5_summary = summarize_stage_d5(d5_rows)
+        d5_json.write_text(json.dumps(d5_summary, indent=2), encoding="utf-8")
+        print(f"\n[Stage D5] Ultra-deep summary ({d5_summary['n_ok']} ok):", flush=True)
+        for g_key, info in d5_summary["geometries"].items():
+            print(
+                f"  {g_key}: p_best={info['p_best']} r_fac_max={info['r_fac_max']:.4f} "
+                f"max_theta={info['max_theta_seam_max']:.3f} mono={info['monotonic_ultra']} "
+                f"first_dip_p={info['first_dip_p']} loom_lift={info['loom_lift_by_p']}",
+                flush=True,
+            )
+        for pair in d5_summary["sc_vs_fwd_ultra"]:
+            print(
+                f"  SC vs FWD {pair['nq']}Q {pair['geometry_label']} p={pair['p']}: "
+                f"fwd={pair['r_fac_fwd']:.4f} sc={pair['r_fac_sc']:.4f} diff={pair['sc_minus_fwd']:+.5f}",
                 flush=True,
             )
 

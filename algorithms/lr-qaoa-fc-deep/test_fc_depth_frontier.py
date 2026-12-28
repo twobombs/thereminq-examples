@@ -188,10 +188,120 @@ def _check_power_law_fit() -> None:
     # Short input (<3 pts) returns fit_ok=False gracefully.
     short = pdf.fit_power_law_saturation([3, 5], [0.88, 0.89])
     assert not short["fit_ok"]
-    print(
-        f"[PASS] fit_power_law_saturation recovery: "
-        f"r_sat={fit['r_sat']:.5f} A={fit['A']:.5f} alpha={fit['alpha']:.4f} R2={fit['r2']:.6f}"
+
+    # Fixed r_sat=1.0 fit recovery and pinned-bound detection (no OptimizeWarning).
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rs_accel = [0.870 + 0.002 * p for p in (3, 5, 10, 20, 30, 50)]
+        f_pin = pdf.fit_power_law_saturation([3, 5, 10, 20, 30, 50], rs_accel)
+        assert f_pin["fit_ok"] and f_pin["r_sat_pinned"]
+        opt_warns = [w for w in caught if "OptimizeWarning" in str(w.category)]
+        assert not opt_warns, f"Unexpected OptimizeWarning: {opt_warns}"
+
+    u_rs = [1.0 - 0.17 * (p ** (-0.30)) for p in ps]
+    ufit = pdf.fit_fixed_rsat_power_law(ps, u_rs, r_sat_fixed=1.0)
+    assert abs(ufit["alpha_unit"] - 0.30) < 1e-2, f"alpha_unit mismatch: {ufit}"
+    assert abs(ufit["A_unit"] - 0.17) < 5e-3, f"A_unit mismatch: {ufit}"
+
+    # Verify decoupled vs loom separation, -gamma exclusion, and non-degenerate alpha regression.
+    synth_rows = []
+    for nq, geom, ewf, a_u, r_sat_dec in (
+        (56, "4x14Q", 0.394, 0.24, 0.925),
+        (56, "3x19Q", 0.469, 0.28, 0.935),
+        (56, "2x28Q", 0.619, 0.36, 0.955),
+    ):
+        for p in (3, 5, 10, 20, 30, 50):
+            synth_rows.append(
+                {
+                    "stage": "D1",
+                    "status": "ok",
+                    "mode": "fc_loom_fwd",
+                    "partition_method": "max_weight_kl",
+                    "nq": nq,
+                    "geometry_label": geom,
+                    "exact_weight_frac": ewf,
+                    "lambda_loom": 1.0,
+                    "gamma_sign": 1.0,
+                    "delta": 0.20,
+                    "p": p,
+                    "r_factorized": 1.0 - 0.17 * (p ** (-a_u)),
+                }
+            )
+            if geom == "4x14Q":
+                synth_rows.append(
+                    {
+                        "stage": "D1",
+                        "status": "ok",
+                        "mode": "fc_loom_fwd",
+                        "partition_method": "max_weight_kl",
+                        "nq": nq,
+                        "geometry_label": geom,
+                        "exact_weight_frac": ewf,
+                        "lambda_loom": 0.0,
+                        "gamma_sign": 1.0,
+                        "delta": 0.20,
+                        "p": p,
+                        "r_factorized": r_sat_dec - 0.12 * (p ** (-0.7)),
+                    }
+                )
+    # Contaminating -gamma row must be excluded.
+    synth_rows.append(
+        {
+            "stage": "D3-NegCtrl",
+            "status": "ok",
+            "mode": "fc_loom_fwd",
+            "partition_method": "max_weight_kl",
+            "nq": 56,
+            "geometry_label": "4x14Q",
+            "exact_weight_frac": 0.394,
+            "lambda_loom": 1.0,
+            "gamma_sign": -1.0,
+            "delta": 0.20,
+            "p": 50,
+            "r_factorized": 0.35,
+        }
     )
+    fits_df, rsat_reg, alpha_reg = pdf.compute_asymptotic_fits(pd.DataFrame(synth_rows))
+    assert set(fits_df["regime"]) == {"loom", "decoupled"}
+    dec_row = fits_df[fits_df["regime"] == "decoupled"].iloc[0]
+    assert dec_row["r_sat"] < 0.96, f"Decoupled r_sat unexpectedly high: {dec_row.to_dict()}"
+    assert rsat_reg["loom"]["pooled"]["status"] == "pinned_at_1.0"
+    assert rsat_reg["loom"]["pooled"]["slope"] is None
+    assert alpha_reg["loom"]["pooled"]["status"] == "ok"
+    assert alpha_reg["loom"]["pooled"]["slope"] > 0.4
+    assert alpha_reg["loom"]["pooled"]["r2"] > 0.99
+    # Negative-gamma row must not reduce loom r_fac_max at p=50.
+    l4 = fits_df[(fits_df["regime"] == "loom") & (fits_df["geometry_label"] == "4x14Q")].iloc[0]
+    assert l4["r_fac_max"] > 0.92
+    print(
+        f"[PASS] fit_power_law_saturation & alpha_unit regression: "
+        f"r_sat={fit['r_sat']:.5f} alpha={fit['alpha']:.4f} "
+        f"alpha_unit_slope={alpha_reg['loom']['pooled']['slope']:.4f} "
+        f"R2={alpha_reg['loom']['pooled']['r2']:.5f}"
+    )
+
+
+def _check_d2_d5_specs() -> None:
+    import run_fc_depth_frontier as rdf  # noqa: PLC0415
+
+    # Stage D2 fast/full include 93Q 3x31Q ([31, 31, 30], 40 GiB) and guard it on 40 GiB.
+    d2_fast = rdf.build_stage_d2_specs("fast", "single", shots=1000)
+    d2_31 = [s for s in d2_fast if s["geometry_label"] == "3x31Q"]
+    assert [s["p"] for s in d2_31] == [3, 5]
+    assert d2_31[0]["patch_sizes"] == [31, 31, 30]
+    sum_gib, _max_gib, _max_qb = rdf._estimate_patch_sv_bounds_gib(93, 3, 31, [31, 31, 30])
+    assert math.isclose(sum_gib, 40.0, abs_tol=1e-6)
+    assert sum_gib <= 0.80 * 80.0 and sum_gib > 0.80 * 40.0
+
+    # Stage D5 fast includes p in {75, 100, 150, 200} across 56Q 3x19Q, 93Q 4x23Q, 50Q 2x25Q.
+    d5_fast = rdf.build_stage_d5_specs("fast", "single", shots=1000)
+    geoms = {(s["nq"], s["geometry_label"]) for s in d5_fast}
+    assert geoms == {(56, "3x19Q"), (93, "4x23Q"), (50, "2x25Q")}
+    assert {s["p"] for s in d5_fast if s["geometry_label"] == "3x19Q"} == {75, 100, 150, 200}
+    assert "D5" in rdf._parse_stages("all")
+    assert rdf._parse_stages("all").index("D5") < rdf._parse_stages("all").index("D4")
+    print("[PASS] Stage D2 93Q 3x31Q (40 GiB VRAM gate) & Stage D5 ultra-deep spec checks")
 
 
 def _check_live_smoke() -> None:
@@ -212,10 +322,13 @@ def _check_live_smoke() -> None:
             print(proc.stderr, file=sys.stderr)
             raise AssertionError(f"Smoke run failed with exit code {proc.returncode}")
 
+        assert "OptimizeWarning" not in proc.stderr and "OptimizeWarning" not in proc.stdout
+
         expected = [
             "stage_d0_gates_15q_deep.json",
             "stage_d1_gate_decision.json",
             "stage_d3_controls.json",
+            "stage_d5_ultra_deep.json",
             "telemetry_fc_depth_frontier.jsonl",
             "telemetry_fc_depth_frontier.parquet",
             "stage_d4_asymptotic_fits.csv",
@@ -232,9 +345,15 @@ def _check_live_smoke() -> None:
         assert d0["all_gates_passed"], f"Stage D0 failed in smoke: {d0}"
         d3 = json.loads((out_dir / "stage_d3_controls.json").read_text(encoding="utf-8"))
         assert d3["anchor_sensitivity"]["n_anchors"] == 5, f"Expected 5 anchors in D3: {d3}"
+        assert d3["deep_neg_control"]["pass"] is True, f"Deep -gamma control failed: {d3['deep_neg_control']}"
+        assert len(d3["deep_neg_control"]["rows"]) == 2
+        d5 = json.loads((out_dir / "stage_d5_ultra_deep.json").read_text(encoding="utf-8"))
+        assert d5["n_ok"] == 2
         df = pd.read_parquet(out_dir / "telemetry_fc_depth_frontier.parquet")
-        assert len(df) >= 25, f"Too few parquet rows: {len(df)}"
+        assert len(df) >= 29, f"Too few parquet rows: {len(df)}"
         assert "theta_seam_max" in df.columns and "aliasing_flag" in df.columns
+        dm = json.loads((out_dir / "stage_d4_decision_matrix.json").read_text(encoding="utf-8"))
+        assert "alpha_vs_exact_weight_regression" in dm
 
         # Verify --resume skips completed tasks cleanly.
         cmd_resume = cmd + ["--resume"]
@@ -247,6 +366,7 @@ def _check_live_smoke() -> None:
         print(
             f"[PASS] Live smoke E2E (--stage all --track smoke --gpu-mode cpu): "
             f"parquet_rows={len(df)}, 5-anchor_std={d3['anchor_sensitivity'].get('std')}, "
+            f"neg_ctrl_pass={d3['deep_neg_control']['pass']}, d5_ok={d5['n_ok']}, "
             f"all 3 PNGs generated & --resume verified"
         )
 
@@ -263,6 +383,7 @@ def main() -> int:
     _check_gate_d1g_logic()
     _check_dedup_and_resume_keys()
     _check_power_law_fit()
+    _check_d2_d5_specs()
     if not args.unit_only:
         _check_live_smoke()
     print("=== ALL DEEP-FRONTIER TESTS PASSED ===")
