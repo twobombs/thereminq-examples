@@ -59,20 +59,37 @@ A 5–50 second GPU statevector simulator is **not** intended for the real-time 
 
 ---
 
-## Verified Live Colab L4 GPU Results on Real JetNet150 (`t150.hdf5`, `ae7b701`)
+## Verified Live Colab L4 GPU Results on Real JetNet150 (`t150.hdf5`)
 
-Executed via [`lhc_jet_clustering_colab.ipynb`](./lhc_jet_clustering_colab.ipynb) (commit `ae7b701`, **NVIDIA L4 22.5 GiB GPU**, 12 vCPUs, `TRACK=fast`, `max_norm`, uncapped `delta = 0.50 / 0.50 / 0.45`, `387 dedup / 388 raw` rows, `pyqrack loaded in notebook kernel: False`):
+### Latest Run: `SEAM_THETA_CAP = 2.6` + `ISING_MODE = hybrid` (`7b4e8ce`, notebook `589c858`)
 
-| Stage / Metric | Live L4 GPU Result (`t150.hdf5`) | Status |
-| :--- | :--- | :--- |
-| **Stage L0 (`15Q`, `2` JetNet events, `d=0.50`)** | Gate A `max\|dr\| = 0.007104` ($\le 1/15 = 0.0667$); Gate B `max r_eff = -0.0858` (shots) / `-0.0878` (fac) | **PASS** |
-| **Stage L2 (`56Q 4x14Q` & `93Q 6x16Q`, `p=50`)** | Deep $-\gamma_k$ collapse across all 4 Track A/B controls (`56Q T2: 0.0024`, `93Q T2: 0.0014`, `T/T* ~ 0.05`); `abs_weight_kl+max_norm` (`0.7502`) vs. `rms_tanh` (`0.3144`); 5-anchor `std = 0.0703` | **PASS** |
-| **Stage L3 (`56Q 3x19Q`, `p=200`, `4 MiB` GPU)** | **`5.26 s`/event**; hit exact global optimum **`loom_r_best = 1.0000`** (`purity = 1.0000`) on **9/10** events (`mean T/T* = 0.9874`) vs. `anti-kT = 1.0000` | **9/10 Exact** |
-| **Stage L3 (`93Q 4x23Q`, `p=200`, `64 MiB` GPU)** | **`140.6 s`/event**; hit exact global optimum **`loom_r_best = 1.0000`** (`purity = 1.0000`) on **7/10** events (`mean T/T* = 0.9902`) vs. `anti-kT = 1.0000` | **7/10 Exact** |
+Executed end-to-end via [`lhc_jet_clustering_colab.ipynb`](./lhc_jet_clustering_colab.ipynb) on **NVIDIA L4 (22.5 GiB GPU, 12 vCPUs)** with `TRACK=fast`, `EVENT_TOPOLOGY=clean_dijet`, `max_norm`, `delta = 0.50 / 0.50 / 0.45`, `SEAM_THETA_CAP = 2.6`, `ISING_MODE = hybrid`, `ISING_QUALITIES = 2,4`, `ISING_BLS_TIME_S = 0.15` (**14/14 self-tests PASS**, `388 dedup / 389 raw` Ghost Loom rows, `188 dedup / 188 raw` `PyQrackIsing` rows, **`pyqrack loaded in notebook kernel: False`**):
 
-### Exact 20-for-20 Seam-Field Aliasing Boundary at $\theta_{\text{seam}}^{\max} = \pi$ (`ae7b701`, Uncapped)
+| Stage / Metric | Prior Uncapped (`ae7b701`) | Latest Capped + Hybrid (`7b4e8ce` / `589c858`) | Status / Gain |
+| :--- | :--- | :--- | :--- |
+| **Test Suite** | 10/10 PASS | **14/14 PASS** (`lhc_ising`, `bls_refine`, seam-cap, `isr_3jet`) | **PASS** |
+| **Stage L0 (`15Q`, `2` JetNet events, `d=0.50`)** | Gate A `0.007104`, Gate B `-0.0858` | Gate A **`0.007101`**, Gate B **`-0.0840`** (`-0.0878` fac) | **PASS** |
+| **Stage L1 (`56Q 3x19Q`, `p=200`)** | 7/10 aliased (`th` up to `5.09 rad`) | `mean r_fac = 0.9639` (`lift = +0.0119`, `th_max = 2.5999`), **9/10 `r_fac >= 0.9865`** | **`mono = False`** (see `003` below) |
+| **Stage L1 (`93Q 4x23Q`, `p=200`)** | 7/10 aliased (`th` up to `6.06 rad`) | `mean r_fac = 0.9586` (`lift = +0.0830`, `th_max = 2.5993`, **`mono = True`**) | Up to **`+0.2044` lift** (`93Q_008`) |
+| **Stage L2 (`56Q_000` & `93Q_000`, `p=50`)** | Uncapped `56Q_000`: `r_fac = 0.7502` (`th = 5.611`) | Capped `56Q_000`: **`r_fac = 0.9505`** (`th = 2.559`); deep $-\gamma$ **4/4 PASS**; 5-anchor `std = 0.1385` | **`+0.2003` direct seam-cap lift** |
+| **Stage L3 (`56Q`, `p=200`, `5.29 s`/evt)** | `9/10` exact (`mean T/T* = 0.9874`) | **`10/10` exact (`T/T* = 1.0000`, `purity = 1.0000`)** vs. `anti-kT = 1.0000` | **`100%` win rate** |
+| **Stage L3 (`93Q`, `p=200`, `140.6 s`/evt)** | `7/10` exact (`mean T/T* = 0.9902`) | **`8/10` exact (`mean T/T* = 0.9998`, `purity = 0.9968`)** vs. `anti-kT = 1.0000` | **`80%` exact** (`93Q_003/008` >= `0.9982`) |
+| **Stage L4 (`PyQrackIsing`, GPU, `188` tasks)** | — | **`13.63 s` total** (`4` workers, **`3.38x`** parallel, **`gpu=True`**), Track A vs. ref **`6/6`** | **`22/22` `T/T* = 1.0000` (`purity = 1.0`)** |
 
-Stage L1 revealed a clean 100% split directly at $\theta_{\text{seam}}^{\max} = \pi\text{ rad}$ (motivating the post-`ae7b701` `--seam-theta-cap 2.6` upgrade):
+#### Stage L4 `PyQrackIsing` GPU Speedup & Hybrid Closure (`589c858`)
+
+- **`15Q`:** `T/T* = 1.0000` in **`13.7 ms`** (`25.4x` faster than Ghost Loom).
+- **`56Q`:** `T/T* = 1.0000` in **`5.3 ms`** (**`1,007.9x` faster** than `5.29 s` Ghost Loom `p=200`; `uniq = 3.00`, `div = 0.0580`).
+- **`93Q`:** `T/T* = 1.0000` in **`18.3 ms`** (**`7,975.7x` faster** than `140.6 s` Ghost Loom `p=200`, peaking at **`10,542.0x`** on `93Q_009`; `uniq = 3.10`, `div = 0.1055`).
+- **`hybrid_loom_bls` (`~151 ms`, CPU `bls_refine`):** Refined the only two non-exact `93Q` Ghost Loom outputs straight to exact optimum (`93Q_003: 0.999748 -> 1.0000`, `93Q_008: 0.998217 -> 1.0000`) at **`~932x`** lower cost than re-running `p = 200`.
+
+#### Residual Diagnostic: Event `003` (`SEAM_THETA_CAP = 2.6`)
+
+18 of 20 JetNet150 events (`000–002`, `004–009`) reached `r_fac = 0.969–0.9997` with positive loom lift under `SEAM_THETA_CAP = 2.6`. Only event `003` dipped after peaking at `p = 50` (`56Q_003`: `0.7629 -> 0.6727`, causing `56Q` `monotonic_r_fac = False`; `93Q_003`: `0.7747 -> 0.6850`) right against the `2.60 rad` ceiling—though its best shot still hit `T/T* = 1.0000` (`56Q_003`) and `0.999748` (`93Q_003`). Testing `SEAM_THETA_CAP = 2.0–2.2` and switching `EVENT_TOPOLOGY = "isr_3jet"` are the next diagnostic runs.
+
+### Prior Baseline Reference: Exact 20-for-20 Seam-Field Aliasing Boundary at $\theta_{\text{seam}}^{\max} = \pi$ (`ae7b701`, Uncapped)
+
+The earlier uncapped run (`387 dedup / 388 raw` rows) revealed a clean 100% split directly at $\theta_{\text{seam}}^{\max} = \pi\text{ rad}$, motivating the `--seam-theta-cap 2.6` upgrade validated above:
 
 | Regime (All 20 JetNet150 Events at `p = 200`) | Events | $\theta_{\text{seam}}^{\max}$ (rad) | Peak Depth | `p = 200` `r_fac` (`L1`) | Decoupled (`L0`) | Loom Lift (`L1 - L0`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -80,8 +97,6 @@ Stage L1 revealed a clean 100% split directly at $\theta_{\text{seam}}^{\max} = 
 | **Sub-$\pi$ (`< 3.14 rad`) — `93Q` (`007–009`)** | **3 / 3** | `1.609 – 2.605` | `p = 200` | **`0.9692 – 0.9937`** (`T/T* = 0.984–0.997`) | `0.7648 – 0.9637` | **`+0.0300` to `+0.2044`** |
 | **Super-$\pi$ (`> 3.14 rad`) — `56Q` (`000–006`)** | **7 / 7** | `3.309 – 5.088` | `p = 20` | `0.3695 – 0.7989` (aliased) | `0.5338 – 0.9927` | `-0.1213` to `-0.2887` |
 | **Super-$\pi$ (`> 3.14 rad`) — `93Q` (`000–006`)** | **7 / 7** | `3.335 – 6.062` | `p = 20–50` | `0.4663 – 0.8463` (aliased) | `0.5781 – 0.9228` | `-0.0749` to `-0.3101` |
-
-*Re-run `lhc_jet_clustering_colab.ipynb` with the new default `SEAM_THETA_CAP = 2.6` (and optionally `EVENT_TOPOLOGY = "isr_3jet"`) to keep events `000–006` sub-$\pi$ and stress-test `anti-kT (R=0.4)`.*
 
 ---
 
