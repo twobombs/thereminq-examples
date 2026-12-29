@@ -96,6 +96,7 @@ def _make_task(
     lambda_loom: float = 1.0,
     gamma_sign: float = 1.0,
     weight_compression: str = "max_norm",
+    seam_theta_cap: float = 2.6,
     anchor: int | None = None,
     anchor_label: str = "leading_pt",
     keep_best_bits: bool = False,
@@ -113,6 +114,7 @@ def _make_task(
         "lambda_loom": float(lambda_loom),
         "gamma_sign": float(gamma_sign),
         "weight_compression": weight_compression,
+        "seam_theta_cap": float(seam_theta_cap),
         "cap_sigma": 3.5,
         "anchor": (int(anchor) if anchor is not None else None),
         "anchor_label": anchor_label,
@@ -195,6 +197,7 @@ def _load_events_cached(
         jetnet_flavor=args.jetnet_flavor,
         cms_path=args.cms_path,
         seed=int(args.seed),
+        topology=args.event_topology,
     )
 
 
@@ -241,6 +244,7 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L0", ev, form, "exact_monolithic", p, args.delta_15q,
                         args.gpu_mode, args.shots, ref, n_patches=1, lambda_loom=1.0,
                         weight_compression=args.weight_compression,
+                        seam_theta_cap=0.0,
                     )
                 )
                 # Gauge-fixed K=1 exact 14Q active
@@ -249,6 +253,7 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L0", ev, form, "lhc_loom_fwd", p, args.delta_15q,
                         args.gpu_mode, args.shots, ref, n_patches=1, lambda_loom=1.0,
                         weight_compression=args.weight_compression,
+                        seam_theta_cap=0.0,
                     )
                 )
                 # Partitioned 3x5Q Ghost Loom (lambda=1)
@@ -257,6 +262,7 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L0", ev, form, "lhc_loom_fwd", p, args.delta_15q,
                         args.gpu_mode, args.shots, ref, n_patches=3, lambda_loom=1.0,
                         weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
                     )
                 )
                 # Partitioned 3x5Q decoupled (lambda=0)
@@ -266,6 +272,7 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                             "L0", ev, form, "lhc_loom_fwd", p, args.delta_15q,
                             args.gpu_mode, args.shots, ref, n_patches=3, lambda_loom=0.0,
                             weight_compression=args.weight_compression,
+                            seam_theta_cap=args.seam_theta_cap,
                         )
                     )
                 # Gate B negative control (-gamma) on 3x5Q at p in {ps[0], ps[2], ps[-1]}
@@ -275,6 +282,7 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                             "L0", ev, form, "lhc_loom_fwd", p, args.delta_15q,
                             args.gpu_mode, args.shots, ref, n_patches=3, lambda_loom=1.0, gamma_sign=-1.0,
                             weight_compression=args.weight_compression,
+                            seam_theta_cap=args.seam_theta_cap,
                         )
                     )
 
@@ -331,6 +339,8 @@ def run_stage_l0(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     summary = {
         "stage": "L0",
         "data_source": events[0].source if events else args.data_source,
+        "event_topology": args.event_topology,
+        "seam_theta_cap": float(args.seam_theta_cap),
         "n_events": len(events),
         "delta_15q": float(args.delta_15q),
         "ps": ps,
@@ -389,6 +399,7 @@ def run_stage_l1(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L1", ev, "thrust_2d", "lhc_loom_fwd", p, delta,
                         args.gpu_mode, args.shots, ref, n_patches=n_patches,
                         lambda_loom=1.0, weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
                         keep_best_bits=(p == cfg["target_p_l3"]),
                     )
                 )
@@ -398,6 +409,7 @@ def run_stage_l1(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L1", ev, "thrust_2d", "lhc_loom_fwd", p, delta,
                         args.gpu_mode, args.shots, ref, n_patches=n_patches,
                         lambda_loom=0.0, weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
                     )
                 )
             # Track A (unsigned Kinematic Max-Cut) on configured subset
@@ -409,6 +421,7 @@ def run_stage_l1(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                             "L1", ev, "kinematic_maxcut", "lhc_loom_fwd", p, delta,
                             args.gpu_mode, args.shots, ref_a, n_patches=n_patches,
                             lambda_loom=1.0, weight_compression=args.weight_compression,
+                            seam_theta_cap=args.seam_theta_cap,
                         )
                     )
         # In quick CPU mode, add one ultra-deep p=200 probe on 56Q 4x14Q event 0
@@ -421,6 +434,7 @@ def run_stage_l1(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L1", ev0, "thrust_2d", "lhc_loom_fwd", 200, delta,
                         "cpu", args.shots, ref0, n_patches=4, lambda_loom=lam,
                         weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
                     )
                 )
 
@@ -479,7 +493,9 @@ def run_stage_l1(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     summary = {
         "stage": "L1",
         "data_source": events_56[0].source if events_56 else args.data_source,
+        "event_topology": args.event_topology,
         "weight_compression": args.weight_compression,
+        "seam_theta_cap": float(args.seam_theta_cap),
         "n_events_per_width": cfg["n_events_wide"],
         "delta_56q": float(args.delta_56q),
         "delta_93q": float(args.delta_93q),
@@ -513,6 +529,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     p_ctrl = 50
     w_comp = str(args.weight_compression)
     alt_comp = "rms_tanh" if w_comp == "max_norm" else "max_norm"
+    seam_cap = float(args.seam_theta_cap)
     tasks: list[dict[str, Any]] = []
 
     # 1. Deep +gamma vs -gamma on 56Q 4x14Q and 93Q 6x16Q (both Track B and Track A)
@@ -527,7 +544,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                 _make_task(
                     "L2", ev, form, "lhc_loom_fwd", p_ctrl, delta,
                     "cpu", args.shots, ref, n_patches=n_pat, lambda_loom=1.0,
-                    gamma_sign=gs, weight_compression=w_comp,
+                    gamma_sign=gs, weight_compression=w_comp, seam_theta_cap=seam_cap,
                 )
             )
 
@@ -539,6 +556,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                 "L2", ev56, "thrust_2d", "lhc_loom_fwd", p_ctrl, float(args.delta_56q),
                 "cpu", args.shots, ref56_t, n_patches=4, lambda_loom=1.0,
                 anchor=anc_idx, anchor_label=label, weight_compression=w_comp,
+                seam_theta_cap=seam_cap,
             )
         )
 
@@ -548,7 +566,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
             _make_task(
                 "L2", ev56, "thrust_2d", "lhc_loom_fwd", p_ctrl, float(args.delta_56q),
                 "cpu", args.shots, ref56_t, n_patches=4, partition_method=pm,
-                lambda_loom=1.0, weight_compression=w_comp,
+                lambda_loom=1.0, weight_compression=w_comp, seam_theta_cap=seam_cap,
             )
         )
     alt_delta = 0.10 if alt_comp == "rms_tanh" else float(args.delta_56q)
@@ -556,9 +574,17 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         _make_task(
             "L2", ev56, "thrust_2d", "lhc_loom_fwd", p_ctrl, alt_delta,
             "cpu", args.shots, ref56_t, n_patches=4, partition_method="abs_weight_kl",
-            lambda_loom=1.0, weight_compression=alt_comp,
+            lambda_loom=1.0, weight_compression=alt_comp, seam_theta_cap=seam_cap,
         )
     )
+    if seam_cap > 0.0:
+        tasks.append(
+            _make_task(
+                "L2", ev56, "thrust_2d", "lhc_loom_fwd", p_ctrl, float(args.delta_56q),
+                "cpu", args.shots, ref56_t, n_patches=4, partition_method="abs_weight_kl",
+                lambda_loom=1.0, weight_compression=w_comp, seam_theta_cap=0.0,
+            )
+        )
 
     raw_recs = wk.run_lhc_sweep(
         tasks, jsonl_path=jsonl_path, workers=args.workers,
@@ -595,6 +621,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         and float(r.get("gamma_sign", 1.0)) > 0.0
         and r.get("partition_method") == "abs_weight_kl"
         and r.get("weight_compression") == w_comp
+        and float(r.get("seam_theta_cap", 0.0)) == seam_cap
         and r.get("anchor_label") == "leading_pt"
     ]
 
@@ -608,6 +635,7 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
             and int(r.get("anchor", -1)) == anc_idx
             and r.get("partition_method") == "abs_weight_kl"
             and r.get("weight_compression") == w_comp
+            and float(r.get("seam_theta_cap", 0.0)) == seam_cap
             and float(r.get("gamma_sign", 1.0)) > 0.0
         ]
         if match:
@@ -627,10 +655,16 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
 
     ablation_rows = [
         {
-            "variant": f"{r['partition_method']}+{r['weight_compression']}",
+            "variant": (
+                f"{r['partition_method']}+{r['weight_compression']}(uncapped)"
+                if (seam_cap > 0.0 and float(r.get("seam_theta_cap", 0.0)) == 0.0)
+                else f"{r['partition_method']}+{r['weight_compression']}"
+            ),
             "partition_method": r["partition_method"],
             "weight_compression": r["weight_compression"],
+            "seam_theta_cap": float(r.get("seam_theta_cap", 0.0)),
             "delta": round(float(r["delta"]), 4),
+            "delta_eff": round(float(r.get("delta_eff", r["delta"])), 6),
             "r_fac": round(float(r["r_factorized"]), 6),
             "thrust_ratio_shots": round(float(r["thrust_ratio_shots"]), 6),
             "exact_abs_weight_frac": round(float(r["exact_abs_weight_frac"]), 6),
@@ -647,7 +681,9 @@ def run_stage_l2(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     summary = {
         "stage": "L2",
         "p_ctrl": p_ctrl,
+        "event_topology": args.event_topology,
         "weight_compression": w_comp,
+        "seam_theta_cap": seam_cap,
         "positive_baselines": pos_rows,
         "deep_negative_controls": neg_rows,
         "deep_neg_pass_all": bool(neg_rows and all(x["pass_le_zero"] for x in neg_rows)),
@@ -684,6 +720,7 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         and float(r.get("gamma_sign", 1.0)) > 0.0
         and int(r.get("p", 0)) == target_p
         and r.get("weight_compression", "max_norm") == args.weight_compression
+        and float(r.get("seam_theta_cap", 2.6)) == float(args.seam_theta_cap)
     ]
     have_ids = {str(r["event_id"]) for r in existing}
     missing_tasks: list[dict[str, Any]] = []
@@ -699,6 +736,7 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                         "L1", ev, "thrust_2d", "lhc_loom_fwd", target_p, delta,
                         args.gpu_mode, args.shots, ref, n_patches=n_patches,
                         lambda_loom=1.0, weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
                         keep_best_bits=True,
                     )
                 )
@@ -844,6 +882,8 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
 
     summary = {
         "stage": "L3",
+        "event_topology": args.event_topology,
+        "seam_theta_cap": float(args.seam_theta_cap),
         "target_p": target_p,
         "telemetry_raw_rows": len(raw_rows),
         "telemetry_dedup_rows": len(dedup_rows),
@@ -876,6 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage", choices=("L0", "L1", "L2", "L3", "all"), default="all")
     p.add_argument("--track", choices=("quick", "fast", "full"), default="fast")
     p.add_argument("--data-source", choices=("auto", "jetnet", "sim_dijet", "cms"), default="auto")
+    p.add_argument("--event-topology", choices=("clean_dijet", "isr_3jet"), default="clean_dijet")
     p.add_argument("--jetnet-flavor", choices=("t", "g", "q", "w", "z"), default="t")
     p.add_argument("--download-jetnet", action="store_true")
     p.add_argument("--cms-path", type=str, default=None)
@@ -886,6 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--timeout-s", type=float, default=3600.0)
     p.add_argument("--weight-compression", choices=("max_norm", "rms_tanh", "rms_unclipped"), default="max_norm")
+    p.add_argument("--seam-theta-cap", type=float, default=2.6)
     p.add_argument("--delta-15q", type=float, default=0.50)
     p.add_argument("--delta-56q", type=float, default=0.50)
     p.add_argument("--delta-93q", type=float, default=0.45)
@@ -906,7 +948,8 @@ def main() -> int:
     n_gpus, vram_gib = wk.probe_gpu_vram_gib()
     print(
         f"LHC Frontier Coordinator | stage={args.stage} track={args.track} "
-        f"source={args.data_source} gpu_mode={args.gpu_mode} "
+        f"source={args.data_source} topology={args.event_topology} "
+        f"seam_cap={args.seam_theta_cap} gpu_mode={args.gpu_mode} "
         f"detected_gpus={n_gpus} vram={vram_gib} cpus={os.cpu_count()}",
         flush=True,
     )

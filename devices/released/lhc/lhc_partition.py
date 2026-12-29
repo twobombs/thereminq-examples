@@ -546,3 +546,39 @@ def reconstruct_lhc_bitstrings(
             full[:, int(global_node)] = arr[:, loc]
     full[:, partition.anchor] = 0
     return full
+
+
+def compute_partition_seam_degree_max(partition: LHCPartition) -> float:
+    """Return static worst-case seam degree D_seam^max over active qubits.
+
+    D_seam^max = max_{i in V_active} (|W_evo[q0, i]| + sum_{(i,j) in E_loom} |W_evo[i, j]|).
+    Uses full loom degree (lambda=1) so L1 and L0 share identical delta_eff.
+    """
+    if not partition.active_nodes:
+        return 0.0
+    max_deg = 0.0
+    for u in partition.active_nodes:
+        deg = abs(float(partition.anchor_evo_map.get(u, 0.0)))
+        for _v, w_evo in partition.loom_evo_adj.get(u, ()):
+            deg += abs(float(w_evo))
+        if deg > max_deg:
+            max_deg = deg
+    return float(max_deg)
+
+
+def compute_seam_safe_delta(
+    delta: float,
+    partition: LHCPartition,
+    seam_theta_cap: float = 2.6,
+) -> tuple[float, float, bool]:
+    """Return (delta_eff, d_seam_max, cap_applied) keeping max seam angle <= seam_theta_cap."""
+    req = float(delta)
+    cap = float(seam_theta_cap)
+    d_max = compute_partition_seam_degree_max(partition)
+    if cap <= 0.0 or partition.n_patches <= 1 or d_max <= 1e-15:
+        return req, d_max, False
+    cap_delta = cap / (2.0 * d_max)
+    if cap_delta < req:
+        return float(cap_delta), d_max, True
+    return req, d_max, False
+

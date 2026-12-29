@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from lhc_events import LHCEvent
-from lhc_partition import LHCPartition, reconstruct_lhc_bitstrings
+from lhc_partition import LHCPartition, compute_seam_safe_delta, reconstruct_lhc_bitstrings
 from lhc_physics import (
     analytical_random_stats_matrix,
     compute_r_eff,
@@ -528,6 +528,10 @@ def run_lhc_monolithic_exact(
         "anchor": -1,
         "p": int(p),
         "delta": float(delta),
+        "delta_eff": float(delta),
+        "seam_theta_cap": 0.0,
+        "seam_degree_max": 0.0,
+        "seam_cap_applied": False,
         "gamma_sign": sp,
         "lambda_loom": 1.0,
         "partition_method": "monolithic",
@@ -570,9 +574,13 @@ def run_lhc_loom_fwd(
     shots: int = 1000,
     is_opencl: bool | None = None,
     formulation: str = "thrust_2d",
+    seam_theta_cap: float = 2.6,
 ) -> dict[str, Any]:
     """Mode 1: Circuit-faithful forward layer-synchronous Ghost Loom on LHC events."""
-    betas, gammas = linear_ramp_schedule(int(p), float(delta))
+    delta_eff, d_seam_max, cap_applied = compute_seam_safe_delta(
+        float(delta), partition, seam_theta_cap=float(seam_theta_cap)
+    )
+    betas, gammas = linear_ramp_schedule(int(p), delta_eff)
     use_gpu = _resolve_is_opencl(is_opencl)
     t_mode = formulation_thrust_mode(formulation)
     t0 = time.perf_counter()
@@ -635,6 +643,10 @@ def run_lhc_loom_fwd(
         "anchor_pt_rank": partition.anchor_pt_rank,
         "p": int(p),
         "delta": float(delta),
+        "delta_eff": round(float(delta_eff), 6),
+        "seam_theta_cap": float(seam_theta_cap),
+        "seam_degree_max": round(float(d_seam_max), 6),
+        "seam_cap_applied": bool(cap_applied),
         "gamma_sign": float(gamma_sign),
         "lambda_loom": float(lambda_loom),
         "partition_method": partition.partition_method,
@@ -685,9 +697,13 @@ def run_lhc_loom_sc(
     alpha: float = 0.7,
     t_max: int = 8,
     tol: float = 1e-4,
+    seam_theta_cap: float = 2.6,
 ) -> dict[str, Any]:
     """Mode 2: Self-consistent iterative Ghost Loom with adaptive under-relaxation."""
-    betas, gammas = linear_ramp_schedule(int(p), float(delta))
+    delta_eff, d_seam_max, cap_applied = compute_seam_safe_delta(
+        float(delta), partition, seam_theta_cap=float(seam_theta_cap)
+    )
+    betas, gammas = linear_ramp_schedule(int(p), delta_eff)
     use_gpu = _resolve_is_opencl(is_opencl)
     t_mode = formulation_thrust_mode(formulation)
     t0 = time.perf_counter()
@@ -799,6 +815,10 @@ def run_lhc_loom_sc(
         "anchor_pt_rank": partition.anchor_pt_rank,
         "p": int(p),
         "delta": float(delta),
+        "delta_eff": round(float(delta_eff), 6),
+        "seam_theta_cap": float(seam_theta_cap),
+        "seam_degree_max": round(float(d_seam_max), 6),
+        "seam_cap_applied": bool(cap_applied),
         "gamma_sign": float(gamma_sign),
         "lambda_loom": float(lambda_loom),
         "partition_method": partition.partition_method,

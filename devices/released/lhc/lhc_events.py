@@ -237,18 +237,188 @@ def _balance_dijet_pt(
     return np.maximum(out, 0.5)
 
 
+def _spread_prong(
+    rng: np.random.Generator,
+    eta0: float,
+    phi0: float,
+    n_parts: int,
+    pt_arr: np.ndarray,
+    fsr_fraction: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray]:
+    order = np.argsort(-pt_arr)
+    etas = np.empty(n_parts, dtype=np.float64)
+    phis = np.empty(n_parts, dtype=np.float64)
+    n_fsr = max(0, int(round(n_parts * fsr_fraction)))
+    fsr_axis_ang = float(rng.uniform(0.0, 2.0 * math.pi))
+    fsr_r = float(rng.uniform(0.46, 0.92))
+    fsr_eta = eta0 + fsr_r * math.cos(fsr_axis_ang)
+    fsr_phi = float(wrap_delta_phi(phi0 + fsr_r * math.sin(fsr_axis_ang)))
+    for rank, idx in enumerate(order):
+        if rank == 0:
+            sig = 0.06
+            etas[idx] = eta0 + rng.normal(0.0, sig)
+            phis[idx] = float(wrap_delta_phi(phi0 + rng.normal(0.0, sig)))
+        elif rank >= max(2, n_parts - n_fsr) and rng.uniform() < 0.85:
+            if rng.uniform() < 0.60:
+                rad = float(rng.uniform(0.42, 0.95))
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                etas[idx] = eta0 + rad * math.cos(ang)
+                phis[idx] = float(wrap_delta_phi(phi0 + rad * math.sin(ang)))
+            else:
+                sig_f = float(rng.uniform(0.09, 0.22))
+                etas[idx] = fsr_eta + rng.normal(0.0, sig_f)
+                phis[idx] = float(wrap_delta_phi(fsr_phi + rng.normal(0.0, sig_f)))
+        else:
+            sig = 0.10 + 0.12 * (rank / max(1.0, float(n_parts)))
+            etas[idx] = eta0 + rng.normal(0.0, sig)
+            phis[idx] = float(wrap_delta_phi(phi0 + rng.normal(0.0, sig)))
+    return np.clip(etas, -2.5, 2.5), phis
+
+
+def _assign_thrust_hemisphere_labels(pt: np.ndarray, phi: np.ndarray) -> np.ndarray:
+    """Assign exact 2D transverse-momentum hemisphere labels (0/1) for 3-jet truth."""
+    px = pt * np.cos(phi)
+    py = pt * np.sin(phi)
+    P = np.column_stack((px, py))
+    angles = np.mod(np.arctan2(py, px), math.pi)
+    uniq = np.sort(np.unique(np.round(angles, 10)))
+    mids = np.append(0.5 * (uniq[:-1] + uniq[1:]), 0.5 * (uniq[-1] + uniq[0] + math.pi)) if uniq.size > 1 else np.array([0.0])
+    normals = np.column_stack((np.cos(mids), np.sin(mids)))
+    signs = np.where((P @ normals.T) >= 0.0, 1.0, -1.0)
+    mags = np.linalg.norm(P.T @ signs, axis=0)
+    best_vec = (P.T @ signs)[:, int(np.argmax(mags))]
+    labels = np.where((P @ best_vec) >= 0.0, 0, 1).astype(np.uint8)
+    lead = int(np.argmax(pt))
+    if labels[lead] == 1:
+        labels = 1 - labels
+    return labels
+
+
+def _balance_3jet_pt(
+    pt_a: np.ndarray,
+    phi_a: np.ndarray,
+    pt_b: np.ndarray,
+    phi_b: np.ndarray,
+    pt_c: np.ndarray,
+    phi_c: np.ndarray,
+    pt_ue: np.ndarray,
+    phi_ue: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Scale Jets B & C gently to preserve transverse balance in 3-jet events."""
+    pa = np.array([float(np.sum(pt_a * np.cos(phi_a))), float(np.sum(pt_a * np.sin(phi_a)))])
+    pb_u = np.array([float(np.sum(pt_b * np.cos(phi_b))), float(np.sum(pt_b * np.sin(phi_b)))])
+    pc_u = np.array([float(np.sum(pt_c * np.cos(phi_c))), float(np.sum(pt_c * np.sin(phi_c)))])
+    # Solve s_b * pb_u + s_c * pc_u = -pa (2x2 linear system) for near-exact recoil balance.
+    M = np.column_stack((pb_u, pc_u))
+    det = float(np.linalg.det(M))
+    if abs(det) > 1e-6:
+        sol = np.linalg.solve(M, -pa)
+        sb, sc = float(sol[0]), float(sol[1])
+        if 0.35 <= sb <= 2.5 and 0.35 <= sc <= 2.5:
+            pt_b = pt_b * sb
+            pt_c = pt_c * sc
+    del pt_ue, phi_ue
+    return np.maximum(pt_a, 0.5), np.maximum(pt_b, 0.5), np.maximum(pt_c, 0.5)
+
+
 def generate_sim_dijet_event(
     nq: int,
     event_idx: int = 0,
     seed: int = 2026,
     ue_fraction: float = 0.18,
     fsr_fraction: float = 0.25,
+    topology: str = "clean_dijet",
 ) -> LHCEvent:
-    """Generate a realistic sqrt(s)=13 TeV dijet + FSR/ISR + soft UE event."""
+    """Generate a realistic sqrt(s)=13 TeV dijet (or 3-jet ISR stress) + UE event."""
     if nq < 6:
         raise ValueError(f"Need nq >= 6 for dijet event, got {nq}.")
+    topo = topology.strip().lower()
+    if topo not in {"clean_dijet", "isr_3jet"}:
+        raise ValueError(f"Unknown topology '{topology}'. Use 'clean_dijet' or 'isr_3jet'.")
+
     ev_seed = int(seed) + 10007 * int(event_idx) + 31 * int(nq)
     rng = np.random.default_rng(ev_seed)
+
+    if topo == "isr_3jet":
+        # 3-jet + UE stress topology: Jet C sits outside R=0.4 of both A & B,
+        # opposite in eta to Jet A (closer to B in 2D DeltaR) yet recoiling at
+        # intermediate azimuth so greedy R=0.4 cone assignment vs global Thrust diverge.
+        n_ue = max(1 if nq >= 12 else 0, int(round(nq * 0.10)))
+        n_rem = nq - n_ue
+        n_c = max(2, int(round(nq * 0.20)))
+        n_a = (n_rem - n_c) // 2 + ((n_rem - n_c) % 2)
+        n_b = n_rem - n_c - n_a
+
+        side = -1.0 if (event_idx % 2 == 0) else 1.0
+        eta_a = float(side * rng.uniform(0.65, 1.25))
+        eta_b = float(-side * rng.uniform(0.55, 1.20))
+        phi_a = float(rng.uniform(-math.pi, math.pi))
+        dphi_b = float(rng.uniform(0.52, 0.78))
+        sign_rot = 1.0 if rng.uniform() < 0.5 else -1.0
+        phi_b = float(wrap_delta_phi(phi_a + math.pi + sign_rot * dphi_b))
+        # Place Jet C in the opposing transverse hemisphere azimuth (closer to Jet B in DeltaR!)
+        # at intermediate angle DeltaPhi(A, C) in [1.45, 1.72] rad where global Thrust splits
+        # can flip relative to pure R=0.4 (eta, phi) cone seeding.
+        dphi_c = float(rng.uniform(1.18, 1.48))
+        phi_c = float(wrap_delta_phi(phi_a - sign_rot * dphi_c))
+        eta_c = float(np.clip(eta_b + rng.normal(0.0, 0.15), -2.2, 2.2))
+
+        jet_pt = float(rng.uniform(240.0, 440.0)) if nq >= 30 else float(rng.uniform(140.0, 240.0))
+        pt_a = _sample_fragmentation_pt(rng, n_a, jet_pt)
+        pt_b = _sample_fragmentation_pt(rng, n_b, jet_pt * float(rng.uniform(0.95, 1.15)))
+        pt_c = _sample_fragmentation_pt(rng, n_c, jet_pt * float(rng.uniform(0.45, 0.65)))
+
+        eta_a_arr, phi_a_arr = _spread_prong(rng, eta_a, phi_a, n_a, pt_a, fsr_fraction=0.18)
+        eta_b_arr, phi_b_arr = _spread_prong(rng, eta_b, phi_b, n_b, pt_b, fsr_fraction=0.18)
+        eta_c_arr, phi_c_arr = _spread_prong(rng, eta_c, phi_c, n_c, pt_c, fsr_fraction=0.08)
+
+        pt_ue = rng.uniform(0.5, 2.2, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+        eta_ue = rng.uniform(-2.4, 2.4, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+        phi_ue = rng.uniform(-math.pi, math.pi, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+
+        pt_a, pt_b, pt_c = _balance_3jet_pt(pt_a, phi_a_arr, pt_b, phi_b_arr, pt_c, phi_c_arr, pt_ue, phi_ue)
+
+        pt = np.concatenate([pt_a, pt_b, pt_c, pt_ue])
+        eta = np.concatenate([eta_a_arr, eta_b_arr, eta_c_arr, eta_ue])
+        phi = np.concatenate([phi_a_arr, phi_b_arr, phi_c_arr, phi_ue])
+        mass = np.full(nq, PION_MASS_GEV, dtype=np.float64)
+        is_ue = np.concatenate([np.zeros(n_a + n_b + n_c, dtype=bool), np.ones(n_ue, dtype=bool)])
+        labels = _assign_thrust_hemisphere_labels(pt, phi)
+
+        sort_idx = np.argsort(-pt, kind="mergesort")
+        pt = pt[sort_idx]
+        eta = eta[sort_idx]
+        phi = phi[sort_idx]
+        mass = mass[sort_idx]
+        labels = labels[sort_idx]
+        is_ue = is_ue[sort_idx]
+        if labels[0] == 1:
+            labels = 1 - labels
+
+        ev = LHCEvent(
+            event_id=f"sim_isr3j_{nq}q_{event_idx:03d}",
+            source="sim_isr3j",
+            nq=nq,
+            pt=pt,
+            eta=eta,
+            phi=phi,
+            mass=mass,
+            truth_labels=labels,
+            is_ue=is_ue,
+            metadata={
+                "seed": ev_seed,
+                "topology": "isr_3jet",
+                "n_jet_a": int(n_a),
+                "n_jet_b": int(n_b),
+                "n_jet_c": int(n_c),
+                "n_ue": int(n_ue),
+                "dphi_ac_rad": round(dphi_c, 4),
+                "pt_min_gev": round(float(pt.min()), 4),
+                "pt_max_gev": round(float(pt.max()), 4),
+            },
+        )
+        ev.metadata["pt_imbalance_ratio"] = round(ev.pt_imbalance_ratio(), 5)
+        return ev
 
     # Hard parton recoil geometry (back-to-back in phi with ISR smearing).
     eta_a = float(rng.uniform(-1.4, 1.4))
@@ -267,44 +437,8 @@ def generate_sim_dijet_event(
     pt_a = _sample_fragmentation_pt(rng, n_a, jet_pt)
     pt_b = _sample_fragmentation_pt(rng, n_b, jet_pt * float(rng.uniform(0.92, 1.08)))
 
-    # Jet A collinear core + wider FSR/sub-prong radiation (DeltaR in [0.42, 0.95]).
-    def _spread_around(
-        eta0: float, phi0: float, n_parts: int, pt_arr: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        order = np.argsort(-pt_arr)
-        etas = np.empty(n_parts, dtype=np.float64)
-        phis = np.empty(n_parts, dtype=np.float64)
-        n_fsr = max(0, int(round(n_parts * fsr_fraction)))
-        fsr_axis_ang = float(rng.uniform(0.0, 2.0 * math.pi))
-        fsr_r = float(rng.uniform(0.46, 0.92))
-        fsr_eta = eta0 + fsr_r * math.cos(fsr_axis_ang)
-        fsr_phi = float(wrap_delta_phi(phi0 + fsr_r * math.sin(fsr_axis_ang)))
-        for rank, idx in enumerate(order):
-            if rank == 0:
-                sig = 0.06
-                etas[idx] = eta0 + rng.normal(0.0, sig)
-                phis[idx] = float(wrap_delta_phi(phi0 + rng.normal(0.0, sig)))
-            elif rank >= max(2, n_parts - n_fsr) and rng.uniform() < 0.85:
-                # Wide-angle FSR / second sub-prong (challenges greedy R=0.4 anti-kT).
-                if rng.uniform() < 0.60:
-                    rad = float(rng.uniform(0.42, 0.95))
-                    ang = float(rng.uniform(0.0, 2.0 * math.pi))
-                    etas[idx] = eta0 + rad * math.cos(ang)
-                    phis[idx] = float(wrap_delta_phi(phi0 + rad * math.sin(ang)))
-                else:
-                    sig_f = float(rng.uniform(0.09, 0.22))
-                    etas[idx] = fsr_eta + rng.normal(0.0, sig_f)
-                    phis[idx] = float(wrap_delta_phi(fsr_phi + rng.normal(0.0, sig_f)))
-            else:
-                # Narrower collinear core for harder fragments, slightly broader for softer.
-                sig = 0.10 + 0.12 * (rank / max(1.0, float(n_parts)))
-                etas[idx] = eta0 + rng.normal(0.0, sig)
-                phis[idx] = float(wrap_delta_phi(phi0 + rng.normal(0.0, sig)))
-        etas = np.clip(etas, -2.5, 2.5)
-        return etas, phis
-
-    eta_a_arr, phi_a_arr = _spread_around(eta_a, phi_a, n_a, pt_a)
-    eta_b_arr, phi_b_arr = _spread_around(eta_b, phi_b, n_b, pt_b)
+    eta_a_arr, phi_a_arr = _spread_prong(rng, eta_a, phi_a, n_a, pt_a, fsr_fraction=fsr_fraction)
+    eta_b_arr, phi_b_arr = _spread_prong(rng, eta_b, phi_b, n_b, pt_b, fsr_fraction=fsr_fraction)
 
     # Soft isotropic underlying event (pT in [0.5, 2.5] GeV).
     pt_ue = rng.uniform(0.5, 2.5, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
@@ -362,6 +496,7 @@ def generate_sim_dijet_event(
         is_ue=is_ue,
         metadata={
             "seed": ev_seed,
+            "topology": "clean_dijet",
             "jet_pt_target_gev": round(jet_pt, 2),
             "n_jet_a": int(n_a),
             "n_jet_b": int(n_b),
@@ -379,9 +514,13 @@ def load_sim_dijet_bank(
     nq: int,
     n_events: int = 20,
     seed: int = 2026,
+    topology: str = "clean_dijet",
 ) -> list[LHCEvent]:
-    """Generate a deterministic bank of simulated dijet + UE events."""
-    return [generate_sim_dijet_event(nq=int(nq), event_idx=i, seed=int(seed)) for i in range(int(n_events))]
+    """Generate a deterministic bank of simulated dijet (or 3-jet ISR) + UE events."""
+    return [
+        generate_sim_dijet_event(nq=int(nq), event_idx=i, seed=int(seed), topology=topology)
+        for i in range(int(n_events))
+    ]
 
 
 def _download_file(url: str, dest: Path, timeout_s: float = 180.0) -> Path:
@@ -426,8 +565,9 @@ def load_jetnet_dijet_bank(
     data_dir: Path | str | None = None,
     download: bool = False,
     seed: int = 2026,
+    topology: str = "clean_dijet",
 ) -> list[LHCEvent]:
-    """Load real JetNet150/JetNet30 HDF5 jets paired into balanced dijet events.
+    """Load real JetNet150/JetNet30 HDF5 jets paired into balanced dijet (or isr_3jet) events.
 
     Caches extracted ``nq``-particle arrays as a compact ``.npz`` under
     ``data_dir/jetnet/`` for fast repeated runs.
@@ -435,10 +575,17 @@ def load_jetnet_dijet_bank(
     flv = flavor.strip().lower()
     if flv not in JETNET150_URLS:
         raise ValueError(f"Unsupported JetNet flavor '{flavor}'. Choose from {sorted(JETNET150_URLS)}.")
+    topo = topology.strip().lower()
+    if topo not in {"clean_dijet", "isr_3jet"}:
+        raise ValueError(f"Unknown topology '{topology}'. Use 'clean_dijet' or 'isr_3jet'.")
+
     root = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
     jn_dir = root / "jetnet"
     use_150 = nq > 56 or (jn_dir / f"{flv}150.hdf5").exists()
-    cache_path = jn_dir / f"jetnet_{flv}_{'150' if use_150 else '30'}_{nq}q_{n_events}ev_s{seed}.npz"
+    topo_tag = "" if topo == "clean_dijet" else f"_{topo}"
+    cache_path = jn_dir / f"jetnet_{flv}_{'150' if use_150 else '30'}{topo_tag}_{nq}q_{n_events}ev_s{seed}.npz"
+    src_name = "jetnet_dijet" if topo == "clean_dijet" else "jetnet_isr3j"
+    id_prefix = f"jetnet_{flv}" if topo == "clean_dijet" else f"jetnet_{flv}_isr3j"
 
     if cache_path.exists():
         npz = np.load(cache_path, allow_pickle=False)
@@ -446,8 +593,8 @@ def load_jetnet_dijet_bank(
         for i in range(int(npz["n_events"])):
             events.append(
                 LHCEvent(
-                    event_id=f"jetnet_{flv}_{nq}q_{i:03d}",
-                    source="jetnet_dijet",
+                    event_id=f"{id_prefix}_{nq}q_{i:03d}",
+                    source=src_name,
                     nq=nq,
                     pt=npz["pt"][i],
                     eta=npz["eta"][i],
@@ -457,6 +604,7 @@ def load_jetnet_dijet_bank(
                     is_ue=npz["is_ue"][i],
                     metadata={
                         "flavor": flv,
+                        "topology": topo,
                         "dataset": "JetNet150" if bool(npz["is_150"]) else "JetNet30",
                         "cached": True,
                     },
@@ -494,7 +642,7 @@ def load_jetnet_dijet_bank(
         counts = np.asarray(jf[:, 3], dtype=np.float64)
         min_mult = max(4, min(n_target_half, 18 if nq >= 50 else 6))
         eligible = np.where(counts >= min_mult)[0]
-        if eligible.size < 2 * n_events:
+        if eligible.size < 3 * n_events:
             eligible = np.arange(n_total)
         # Deterministic shuffle of eligible pool.
         perm = rng.permutation(eligible)
@@ -502,6 +650,92 @@ def load_jetnet_dijet_bank(
         events = []
 
         for ev_idx in range(n_events):
+            if topo == "isr_3jet":
+                idx_a = int(perm[cursor % perm.size])
+                idx_b = int(perm[(cursor + 1) % perm.size])
+                idx_c = int(perm[(cursor + 2) % perm.size])
+                cursor += 3
+
+                n_ue_tgt = max(1 if nq >= 12 else 0, int(round(nq * 0.08)))
+                n_c_tgt = max(2, int(round(nq * 0.16)))
+                n_a_tgt = int(round(nq * 0.40))
+                n_b_tgt = max(2, nq - n_a_tgt - n_c_tgt - n_ue_tgt)
+
+                pt_a, eta_a_raw, phi_a_rel = _extract_jetnet_jet(pf[idx_a], jf[idx_a], n_a_tgt)
+                pt_b, eta_b_raw, phi_b_rel = _extract_jetnet_jet(pf[idx_b], jf[idx_b], n_b_tgt)
+                pt_c, eta_c_raw, phi_c_rel = _extract_jetnet_jet(pf[idx_c], jf[idx_c], n_c_tgt)
+
+                side = -1.0 if (ev_idx % 2 == 0) else 1.0
+                eta_a0 = float(side * rng.uniform(0.65, 1.25))
+                eta_b0 = float(-side * rng.uniform(0.55, 1.20))
+                eta_c0 = float(np.clip(eta_b0 + rng.normal(0.0, 0.15), -2.2, 2.2))
+
+                eta_a = np.clip(eta_a0 + (eta_a_raw - float(np.mean(eta_a_raw))), -2.5, 2.5) if eta_a_raw.size else eta_a_raw
+                eta_b = np.clip(eta_b0 + (eta_b_raw - float(np.mean(eta_b_raw))), -2.5, 2.5) if eta_b_raw.size else eta_b_raw
+                eta_c = np.clip(eta_c0 + (eta_c_raw - float(np.mean(eta_c_raw))), -2.5, 2.5) if eta_c_raw.size else eta_c_raw
+
+                phi_a0 = float(rng.uniform(-math.pi, math.pi))
+                dphi_b = float(rng.uniform(0.52, 0.78))
+                sign_rot = 1.0 if rng.uniform() < 0.5 else -1.0
+                phi_b0 = float(wrap_delta_phi(phi_a0 + math.pi + sign_rot * dphi_b))
+                dphi_c = float(rng.uniform(1.18, 1.48))
+                phi_c0 = float(wrap_delta_phi(phi_a0 - sign_rot * dphi_c))
+
+                phi_a = np.asarray(wrap_delta_phi(phi_a0 + phi_a_rel), dtype=np.float64)
+                phi_b = np.asarray(wrap_delta_phi(phi_b0 + phi_b_rel), dtype=np.float64)
+                phi_c = np.asarray(wrap_delta_phi(phi_c0 + phi_c_rel), dtype=np.float64)
+
+                sa = max(1e-6, float(pt_a.sum()))
+                if pt_b.size:
+                    pt_b = pt_b * (sa / max(1e-6, float(pt_b.sum())))
+                if pt_c.size:
+                    pt_c = pt_c * (0.50 * sa / max(1e-6, float(pt_c.sum())))
+
+                n_have = int(pt_a.size + pt_b.size + pt_c.size)
+                n_ue = max(0, nq - n_have)
+                pt_ue = rng.uniform(0.5, 2.2, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+                eta_ue = rng.uniform(-2.3, 2.3, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+                phi_ue = rng.uniform(-math.pi, math.pi, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
+
+                pt_a, pt_b, pt_c = _balance_3jet_pt(pt_a, phi_a, pt_b, phi_b, pt_c, phi_c, pt_ue, phi_ue)
+
+                pt = np.concatenate([pt_a, pt_b, pt_c, pt_ue])[:nq]
+                eta = np.concatenate([eta_a, eta_b, eta_c, eta_ue])[:nq]
+                phi = np.concatenate([phi_a, phi_b, phi_c, phi_ue])[:nq]
+                is_ue = np.concatenate([np.zeros(n_have, dtype=bool), np.ones(n_ue, dtype=bool)])[:nq]
+                labels = _assign_thrust_hemisphere_labels(pt, phi)
+                pt = np.maximum(pt, 0.5)
+                mass = np.full(nq, PION_MASS_GEV, dtype=np.float64)
+                order = np.argsort(-pt, kind="mergesort")
+                pt, eta, phi, labels, is_ue = pt[order], eta[order], phi[order], labels[order], is_ue[order]
+                if labels[0] == 1:
+                    labels = 1 - labels
+                ev = LHCEvent(
+                    event_id=f"{id_prefix}_{nq}q_{ev_idx:03d}",
+                    source=src_name,
+                    nq=nq,
+                    pt=pt,
+                    eta=eta,
+                    phi=phi,
+                    mass=mass,
+                    truth_labels=labels,
+                    is_ue=is_ue,
+                    metadata={
+                        "flavor": flv,
+                        "topology": topo,
+                        "dataset": "JetNet150" if use_150 else "JetNet30",
+                        "jet_idx_a": idx_a,
+                        "jet_idx_b": idx_b,
+                        "jet_idx_c": idx_c,
+                        "n_ue_fill": int(n_ue),
+                        "pt_min_gev": round(float(pt.min()), 4),
+                        "pt_max_gev": round(float(pt.max()), 4),
+                    },
+                )
+                ev.metadata["pt_imbalance_ratio"] = round(ev.pt_imbalance_ratio(), 5)
+                events.append(ev)
+                continue
+
             # Find two jets with enough active constituents if possible.
             idx_a = int(perm[cursor % perm.size])
             idx_b = int(perm[(cursor + 1) % perm.size])
@@ -576,8 +810,8 @@ def load_jetnet_dijet_bank(
                 labels = 1 - labels
 
             ev = LHCEvent(
-                event_id=f"jetnet_{flv}_{nq}q_{ev_idx:03d}",
-                source="jetnet_dijet",
+                event_id=f"{id_prefix}_{nq}q_{ev_idx:03d}",
+                source=src_name,
                 nq=nq,
                 pt=pt,
                 eta=eta,
@@ -587,6 +821,7 @@ def load_jetnet_dijet_bank(
                 is_ue=is_ue,
                 metadata={
                     "flavor": flv,
+                    "topology": topo,
                     "dataset": "JetNet150" if use_150 else "JetNet30",
                     "jet_idx_a": idx_a,
                     "jet_idx_b": idx_b,
@@ -761,11 +996,12 @@ def load_lhc_event_bank(
     jetnet_flavor: str = "t",
     cms_path: Path | str | None = None,
     seed: int = 2026,
+    topology: str = "clean_dijet",
 ) -> list[LHCEvent]:
     """Unified LHC event bank loader with graceful, logged fallback."""
     src = source.strip().lower()
     if src == "sim_dijet":
-        return load_sim_dijet_bank(nq=nq, n_events=n_events, seed=seed)
+        return load_sim_dijet_bank(nq=nq, n_events=n_events, seed=seed, topology=topology)
     if src == "cms":
         if cms_path is None:
             raise ValueError("source='cms' requires cms_path / --cms-path.")
@@ -778,6 +1014,7 @@ def load_lhc_event_bank(
             data_dir=data_dir,
             download=download,
             seed=seed,
+            topology=topology,
         )
     if src != "auto":
         raise ValueError(f"Unknown data source '{source}'. Expected auto, jetnet, sim_dijet, or cms.")
@@ -793,13 +1030,14 @@ def load_lhc_event_bank(
             data_dir=data_dir,
             download=download,
             seed=seed,
+            topology=topology,
         )
-        print(f"[events] Loaded JetNet ({jetnet_flavor}) dijet bank (nq={nq}, n={len(evs)})", flush=True)
+        print(f"[events] Loaded JetNet ({jetnet_flavor}, {topology}) bank (nq={nq}, n={len(evs)})", flush=True)
         return evs
     except Exception as exc:
         print(
             f"[events] JetNet unavailable ({exc}); falling back to realistic sim_dijet "
-            f"(nq={nq}, n={n_events}).",
+            f"({topology}, nq={nq}, n={n_events}).",
             flush=True,
         )
-        return load_sim_dijet_bank(nq=nq, n_events=n_events, seed=seed)
+        return load_sim_dijet_bank(nq=nq, n_events=n_events, seed=seed, topology=topology)

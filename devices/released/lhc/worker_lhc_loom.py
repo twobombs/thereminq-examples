@@ -54,6 +54,7 @@ DEDUP_KEYS: tuple[str, ...] = (
     "lambda_loom",
     "gamma_sign",
     "weight_compression",
+    "seam_theta_cap",
 )
 
 
@@ -319,6 +320,7 @@ def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
             patch_sizes=payload.get("patch_sizes"),
             seed=int(payload.get("seed", 42)),
         )
+        seam_theta_cap = float(payload.get("seam_theta_cap", 2.6))
         if mode == "lhc_loom_sc":
             rec = eng.run_lhc_loom_sc(
                 event=event,
@@ -336,6 +338,7 @@ def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
                 t_max=int(payload.get("t_max", 8)),
                 alpha=float(payload.get("sc_alpha", 0.7)),
                 tol=float(payload.get("sc_tol", 1e-4)),
+                seam_theta_cap=seam_theta_cap,
             )
         else:
             rec = eng.run_lhc_loom_fwd(
@@ -351,6 +354,7 @@ def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
                 shots=shots,
                 is_opencl=use_gpu,
                 formulation=formulation,
+                seam_theta_cap=seam_theta_cap,
             )
 
     # Optionally omit bulky bitstring from telemetry JSONL while keeping summary metrics.
@@ -428,6 +432,7 @@ def dispatch_lhc_task(
             "lambda_loom": float(task.get("lambda_loom", 1.0)),
             "gamma_sign": float(task.get("gamma_sign", 1.0)),
             "weight_compression": str(task.get("weight_compression", "rms_tanh")),
+            "seam_theta_cap": 0.0 if str(task.get("mode", "lhc_loom_fwd")) == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
             "wall_time_s": round(time.perf_counter() - t0, 4),
             "status": f"error_rc{proc.returncode}",
             "error": err_tail,
@@ -450,6 +455,7 @@ def dispatch_lhc_task(
             "lambda_loom": float(task.get("lambda_loom", 1.0)),
             "gamma_sign": float(task.get("gamma_sign", 1.0)),
             "weight_compression": str(task.get("weight_compression", "rms_tanh")),
+            "seam_theta_cap": 0.0 if str(task.get("mode", "lhc_loom_fwd")) == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
             "wall_time_s": round(time.perf_counter() - t0, 4),
             "status": "timeout",
         }
@@ -494,6 +500,7 @@ def _task_match_key(task: Mapping[str, Any], n_gpus: int) -> tuple[Any, ...]:
         "lambda_loom": 1.0 if mode == "exact_monolithic" else float(task.get("lambda_loom", 1.0)),
         "gamma_sign": float(task.get("gamma_sign", 1.0)),
         "weight_compression": str(task.get("weight_compression", "rms_tanh")),
+        "seam_theta_cap": 0.0 if mode == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
     }
     return _dedup_key(stub)
 

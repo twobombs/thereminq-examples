@@ -231,6 +231,76 @@ def check_dedup_and_plot_smoke() -> None:
     print("[PASS] 10. Telemetry dedup, Parquet export & Matplotlib smoke test")
 
 
+def check_seam_safe_delta_cap() -> None:
+    from lhc_partition import compute_seam_safe_delta  # noqa: PLC0415
+
+    # Sub-pi partition stays untouched; high-degree partition is capped strictly.
+    ev = generate_sim_dijet_event(56, event_idx=0, seed=2026)
+    W_eval = build_event_weights(ev, "thrust_2d")
+    W_evo, _ = compress_evolution_weights(W_eval, mode="max_norm")
+    p_kl = partition_lhc_graph(ev, W_eval, W_evo, n_patches=4, method="abs_weight_kl")
+    d_eff, d_max, applied = compute_seam_safe_delta(0.50, p_kl, seam_theta_cap=2.6)
+    assert d_max > 0.0
+    assert 2.0 * d_eff * d_max <= 2.6 + 1e-12
+    assert (not applied) or (d_eff < 0.50)
+
+    # K=1 partition is never capped.
+    p_k1 = partition_lhc_graph(ev, W_eval, W_evo, n_patches=1, method="abs_weight_kl")
+    d_k1, _dm1, app_k1 = compute_seam_safe_delta(0.50, p_k1, seam_theta_cap=2.6)
+    assert d_k1 == 0.50 and not app_k1
+
+    # Synthetic high-seam-degree event: verify live PyQrack theta_seam_max <= 2.6 + 1e-4.
+    p_sig = partition_lhc_graph(ev, W_eval, W_evo, n_patches=4, method="signed_kl")
+    d_sig, dm_sig, app_sig = compute_seam_safe_delta(0.50, p_sig, seam_theta_cap=2.6)
+    assert app_sig and d_sig < 0.50 and (2.0 * d_sig * dm_sig <= 2.6 + 1e-9)
+    res_cap = wk.dispatch_lhc_task(
+        {
+            "stage": "unit",
+            "event": ev.to_dict(),
+            "formulation": "thrust_2d",
+            "mode": "lhc_loom_fwd",
+            "gpu_mode": "cpu",
+            "n_patches": 4,
+            "partition_method": "signed_kl",
+            "p": 15,
+            "delta": 0.50,
+            "weight_compression": "max_norm",
+            "seam_theta_cap": 2.6,
+            "lambda_loom": 1.0,
+            "gamma_sign": 1.0,
+            "shots": 100,
+        },
+        timeout_s=120.0,
+        n_gpus=0,
+        vram_gib=None,
+    )
+    assert res_cap.get("status") == "ok" and res_cap.get("seam_cap_applied") is True
+    assert float(res_cap["theta_seam_max"]) <= 2.6 + 1e-3, f"Exceeded cap: {res_cap['theta_seam_max']}"
+    print(
+        f"[PASS] 11. Seam-safe delta cap (signed_kl d_max={dm_sig:.2f}, d_eff={d_sig:.4f}, "
+        f"live theta_max={res_cap['theta_seam_max']:.3f} <= 2.600 rad)"
+    )
+
+
+def check_isr3jet_stress_topology() -> None:
+    sub_opt = []
+    ratios = []
+    for idx in range(5):
+        ev = generate_sim_dijet_event(56, event_idx=idx, seed=2026, topology="isr_3jet")
+        assert ev.source == "sim_isr3j" and ev.metadata.get("topology") == "isr_3jet"
+        ref = solve_exact_transverse_thrust(ev)
+        akt = cluster_antikt_exclusive_2jet(ev, R=0.4, thrust_opt=float(ref["thrust_opt"]))
+        tr = float(akt["thrust_ratio"])
+        ratios.append(tr)
+        if tr < 0.99:
+            sub_opt.append(idx)
+    assert sub_opt, f"Expected anti-kT R=0.4 < 0.99 on at least one isr_3jet event, got {ratios}"
+    print(
+        f"[PASS] 12. isr_3jet stress topology ({len(sub_opt)}/5 events anti-kT T/T* < 0.99; "
+        f"ratios={[round(x, 4) for x in ratios]})"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unit & integration tests for LHC Jet Clustering track.")
     parser.add_argument("--unit-only", action="store_true", help="Skip live PyQrack subprocess check.")
@@ -249,6 +319,11 @@ def main() -> int:
     else:
         print("[SKIP] 9. Live PyQrack subprocess check (--unit-only)")
     check_dedup_and_plot_smoke()
+    if not args.unit_only:
+        check_seam_safe_delta_cap()
+    else:
+        print("[SKIP] 11. Live seam-safe delta cap check (--unit-only)")
+    check_isr3jet_stress_topology()
     print("=== ALL TESTS PASSED ===")
     return 0
 
