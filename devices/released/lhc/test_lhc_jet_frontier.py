@@ -49,9 +49,10 @@ def check_ascii_only() -> None:
 def check_pre_import_isolation() -> None:
     assert "pyqrack" not in sys.modules, "pyqrack leaked into coordinator sys.modules!"
     # Trigger imports of every coordinator module
+    import lhc_ising  # noqa: F401, PLC0415
     import run_lhc_jet_frontier  # noqa: F401, PLC0415
 
-    assert "pyqrack" not in sys.modules, "run_lhc_jet_frontier imported pyqrack!"
+    assert "pyqrack" not in sys.modules, "coordinator or lhc_ising imported pyqrack!"
     print("[PASS] 2. Pre-import isolation (pyqrack absent from coordinator sys.modules)")
 
 
@@ -301,6 +302,123 @@ def check_isr3jet_stress_topology() -> None:
     )
 
 
+def check_lhc_ising_isolation_and_solvers() -> None:
+    import lhc_ising as qi  # noqa: PLC0415
+
+    assert "pyqrack" not in sys.modules, "lhc_ising imported pyqrack!"
+    if not qi.is_pyqrackising_available():
+        print("[SKIP] 13. PyQrackIsing solver check (pyqrackising not installed)")
+        return
+
+    ev15 = generate_sim_dijet_event(15, event_idx=0, seed=2026, topology="clean_dijet")
+    ev56 = generate_sim_dijet_event(56, event_idx=0, seed=2026, topology="isr_3jet")
+    for ev, form in (
+        (ev15, "thrust_2d"),
+        (ev15, "kinematic_maxcut"),
+        (ev56, "thrust_2d"),
+        (ev56, "kinematic_maxcut"),
+    ):
+        W = build_event_weights(ev, form)
+        for solver in ("spin_glass_solver", "maxcut_tfim", "spin_glass_solver_bls"):
+            res = qi.run_lhc_ising_solver(
+                ev, formulation=form, solver=solver, quality=2,
+                is_maxcut_gpu=False, bls_time_limit=0.15, seed=42, W_eval=W,
+            )
+            assert res["status"] == "ok", f"{solver} failed on {ev.nq}Q {form}: {res}"
+            bits = np.asarray(res["best_bits"], dtype=np.uint8)
+            cut_check = float(evaluate_cuts_matrix(bits[None, :], W)[0])
+            assert abs(cut_check - float(res["best_cut"])) <= 1e-4 * max(1.0, abs(cut_check))
+            if solver == "spin_glass_solver_bls" and form == "thrust_2d":
+                assert float(res["thrust_ratio"]) >= 0.99, f"BLS thrust_ratio too low: {res['thrust_ratio']}"
+
+    # Verify bls_refine lifts a noisy random initial guess to near-exact Thrust optimum
+    W56 = build_event_weights(ev56, "thrust_2d")
+    rng = np.random.default_rng(123)
+    guess = rng.integers(0, 2, size=ev56.nq, dtype=np.uint8)
+    ref_res = qi.run_lhc_ising_solver(
+        ev56, formulation="thrust_2d", solver="bls_refine", quality=2,
+        is_maxcut_gpu=False, best_guess=guess, bls_time_limit=0.15, seed=42, W_eval=W56,
+        is_hybrid_refined=True, label_override="hybrid_test",
+    )
+    assert ref_res["status"] == "ok" and float(ref_res["thrust_ratio"]) >= 0.99
+    assert "pyqrack" not in sys.modules, "lhc_ising leaked pyqrack import!"
+    print(
+        f"[PASS] 13. PyQrackIsing isolation & solvers (56Q isr_3jet bls_refine "
+        f"T/T*={ref_res['thrust_ratio']:.5f}, wall={ref_res['wall_time_ms']:.1f}ms)"
+    )
+
+
+def check_lhc_ising_ensemble_and_plot() -> None:
+    import lhc_ising as qi  # noqa: PLC0415
+
+    if not qi.is_pyqrackising_available():
+        print("[SKIP] 14. PyQrackIsing ensemble & Fig L4 check (pyqrackising not installed)")
+        return
+
+    ev56 = generate_sim_dijet_event(56, event_idx=0, seed=2026, topology="isr_3jet")
+    ref = solve_exact_transverse_thrust(ev56)
+    rng = np.random.default_rng(99)
+    seed_bits = rng.integers(0, 2, size=ev56.nq, dtype=np.uint8)
+    ens = qi.run_lhc_ising_diversified_ensemble(
+        ev56, formulation="thrust_2d",
+        solvers=("spin_glass_solver", "maxcut_tfim", "spin_glass_solver_bls"),
+        qualities=(2,), is_maxcut_gpu=False, seed_bits=seed_bits,
+        bls_time_limit=0.10, seed=42, ref_info=ref,
+    )
+    assert ens["n_candidates"] >= 5 and ens["n_unique_partitions"] >= 2
+    assert ens["gain_t_ratio_vs_seed"] is not None and ens["gain_t_ratio_vs_seed"] > 0.0
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        jp = d / "telemetry_lhc_ising.jsonl"
+        for r in ens["rows"]:
+            wk.append_jsonl(jp, r)
+        wk.append_jsonl(jp, ens["rows"][0])  # duplicate
+        dedup = qi.deduplicate_ising_rows(wk.load_jsonl(jp))
+        assert len(dedup) == len(ens["rows"])
+        pq = qi.consolidate_ising_parquet(jp, d / "telemetry_lhc_ising.parquet")
+        assert pq.exists()
+
+        summary = {
+            "stage": "L4",
+            "ising_mode": "hybrid",
+            "aggregates_by_nq": {
+                "56Q": {
+                    "mean_unique_partitions": ens["n_unique_partitions"],
+                    "mean_hybrid_pt_purity": ens["best_hybrid_row"]["truth_pt_purity"],
+                }
+            },
+            "solver_aggregates": [
+                {"formulation": "kinematic_maxcut", "nq": 56, "solver_label": "spin_glass_solver", "mean_r": 1.0, "mean_t_ratio": 0.99, "mean_wall_ms": 3.0}
+            ],
+            "comparison_rows": [
+                {
+                    "event_id": ev56.event_id,
+                    "nq": 56,
+                    "loom_t_ratio_best": 0.95,
+                    "loom_wall_ms": 5000.0,
+                    "antikt_t_ratio": 0.94,
+                    "antikt_wall_ms": 20.0,
+                    "tfim_wall_ms": 2.0,
+                    "sgs_t_ratio": 0.99,
+                    "sgs_wall_ms": 3.0,
+                    "sgs_bls_t_ratio": 1.0,
+                    "sgs_bls_wall_ms": 150.0,
+                    "hybrid_loom_bls_wall_ms": 150.0,
+                    "hybrid_t_ratio": 1.0,
+                }
+            ],
+        }
+        (d / "stage_l4_ising_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        fig_path = plt_lhc.plot_fig_l4(d)
+        assert fig_path is not None and fig_path.exists()
+    print(
+        f"[PASS] 14. PyQrackIsing ensemble & Fig L4 smoke test "
+        f"(unique={ens['n_unique_partitions']}, div={ens['mean_hamming_diversity']:.4f}, "
+        f"gain_T/T*={ens['gain_t_ratio_vs_seed']:+.4f})"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unit & integration tests for LHC Jet Clustering track.")
     parser.add_argument("--unit-only", action="store_true", help="Skip live PyQrack subprocess check.")
@@ -324,6 +442,8 @@ def main() -> int:
     else:
         print("[SKIP] 11. Live seam-safe delta cap check (--unit-only)")
     check_isr3jet_stress_topology()
+    check_lhc_ising_isolation_and_solvers()
+    check_lhc_ising_ensemble_and_plot()
     print("=== ALL TESTS PASSED ===")
     return 0
 

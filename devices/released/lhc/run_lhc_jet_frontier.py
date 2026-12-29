@@ -880,6 +880,14 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     raw_rows = wk.load_jsonl(jsonl_path)
     dedup_rows = wk.deduplicate_lhc_rows(raw_rows)
 
+    loom_best_bits_by_event: dict[str, list[int]] = {}
+    loom_wall_s_by_event: dict[str, float] = {}
+    for ev_id, r in by_ev.items():
+        if r.get("best_bits") is not None:
+            loom_best_bits_by_event[ev_id] = [int(x) for x in r["best_bits"]]
+        if r.get("wall_time_s") is not None:
+            loom_wall_s_by_event[ev_id] = round(float(r["wall_time_s"]), 4)
+
     summary = {
         "stage": "L3",
         "event_topology": args.event_topology,
@@ -891,6 +899,8 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         "aggregates": agg_by_nq,
         "flagship_event_display": flagship_display,
         "comparison_rows": comparison_rows,
+        "loom_best_bits_by_event": loom_best_bits_by_event,
+        "loom_wall_s_by_event": loom_wall_s_by_event,
     }
     _write_json(out_dir / "stage_l3_head_to_head.json", summary)
     print(f"[L3] Parquet: {parquet_path} ({len(dedup_rows)} dedup / {len(raw_rows)} raw rows)", flush=True)
@@ -911,9 +921,370 @@ def run_stage_l3(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     return summary
 
 
+def _resolve_ising_qualities(raw: str, track: str) -> tuple[int, ...]:
+    txt = str(raw or "").strip()
+    if txt:
+        vals = [int(x.strip()) for x in txt.split(",") if x.strip()]
+        if vals:
+            return tuple(vals)
+    t = track.strip().lower()
+    if t == "quick":
+        return (2,)
+    if t == "fast":
+        return (2, 4)
+    return (2, 4, 6)
+
+
+def _resolve_ising_solvers(raw: str) -> tuple[str, ...]:
+    vals = [x.strip() for x in str(raw or "").split(",") if x.strip()]
+    return tuple(vals) if vals else ("spin_glass_solver", "maxcut_tfim", "spin_glass_solver_bls")
+
+
+def _load_loom_seeds_and_stats(
+    out_dir: Path,
+    jsonl_path: Path,
+) -> tuple[dict[str, list[int]], dict[str, float], dict[str, dict[str, Any]]]:
+    """Load Ghost Loom best_bits, wall times (s), and L3 comparison rows if available."""
+    bits_map: dict[str, list[int]] = {}
+    wall_map: dict[str, float] = {}
+    l3_rows: dict[str, dict[str, Any]] = {}
+
+    l3_path = out_dir / "stage_l3_head_to_head.json"
+    if l3_path.exists():
+        try:
+            l3 = json.loads(l3_path.read_text(encoding="utf-8"))
+            for k, v in (l3.get("loom_best_bits_by_event") or {}).items():
+                if v is not None:
+                    bits_map[str(k)] = [int(x) for x in v]
+            for k, v in (l3.get("loom_wall_s_by_event") or {}).items():
+                if v is not None:
+                    wall_map[str(k)] = float(v)
+            for row in l3.get("comparison_rows") or []:
+                l3_rows[str(row["event_id"])] = row
+        except Exception:
+            pass
+
+    if jsonl_path.exists():
+        for r in wk.deduplicate_lhc_rows(wk.load_jsonl(jsonl_path)):
+            if (
+                r.get("status") == "ok"
+                and r.get("formulation") == "thrust_2d"
+                and float(r.get("lambda_loom", 1.0)) == 1.0
+                and float(r.get("gamma_sign", 1.0)) > 0.0
+            ):
+                eid = str(r["event_id"])
+                if eid not in bits_map and r.get("best_bits") is not None:
+                    bits_map[eid] = [int(x) for x in r["best_bits"]]
+                if eid not in wall_map and r.get("wall_time_s") is not None:
+                    wall_map[eid] = float(r["wall_time_s"])
+    return bits_map, wall_map, l3_rows
+
+
+def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path) -> dict[str, Any]:
+    """Stage L4: Optional PyQrackIsing speedup, diversification & hybrid BLS refinement."""
+    import lhc_ising as qi  # noqa: PLC0415
+
+    ising_mode = str(args.ising_mode).strip().lower()
+    print(f"\n=== Stage L4: PyQrackIsing Benchmark & Hybrid Diversification (mode={ising_mode}) ===", flush=True)
+    if not qi.is_pyqrackising_available():
+        raise RuntimeError(
+            "pyqrackising is not installed. Install it via `pip install pyqrackising` "
+            "or run with `--ising-mode off`."
+        )
+
+    out_dir = Path(args.out_dir)
+    ising_jsonl = out_dir / "telemetry_lhc_ising.jsonl"
+    ising_parquet = out_dir / "telemetry_lhc_ising.parquet"
+    if not args.resume and ising_jsonl.exists():
+        ising_jsonl.unlink()
+
+    solvers = _resolve_ising_solvers(args.ising_solvers)
+    qualities = _resolve_ising_qualities(args.ising_qualities, args.track)
+    is_gpu = str(args.gpu_mode) != "cpu"
+    bls_time_limit = float(args.ising_bls_time_s)
+
+    events_15 = _load_events_cached(15, cfg["n_events_15q"], args)
+    events_56 = _load_events_cached(56, cfg["n_events_wide"], args)
+    events_93 = _load_events_cached(93, cfg["n_events_wide"], args)
+    n_track_a_wide = max(2, int(cfg["track_a_events_l1"]))
+
+    refs_t2_15 = _precompute_event_refs(events_15, "thrust_2d")
+    refs_t2_56 = _precompute_event_refs(events_56, "thrust_2d")
+    refs_t2_93 = _precompute_event_refs(events_93, "thrust_2d")
+    refs_a_15 = _precompute_event_refs(events_15, "kinematic_maxcut")
+    refs_a_56 = _precompute_event_refs(events_56[:n_track_a_wide], "kinematic_maxcut")
+    refs_a_93 = _precompute_event_refs(events_93[:n_track_a_wide], "kinematic_maxcut")
+
+    events_by_form: dict[str, list[tuple[LHCEvent, dict[str, Any]]]] = {
+        "thrust_2d": (
+            [(ev, refs_t2_15[ev.event_id]) for ev in events_15]
+            + [(ev, refs_t2_56[ev.event_id]) for ev in events_56]
+            + [(ev, refs_t2_93[ev.event_id]) for ev in events_93]
+        ),
+        "kinematic_maxcut": (
+            [(ev, refs_a_15[ev.event_id]) for ev in events_15]
+            + [(ev, refs_a_56[ev.event_id]) for ev in events_56[:n_track_a_wide]]
+            + [(ev, refs_a_93[ev.event_id]) for ev in events_93[:n_track_a_wide]]
+        ),
+    }
+
+    loom_bits_map, loom_wall_map, l3_rows = _load_loom_seeds_and_stats(out_dir, jsonl_path)
+    seed_bits_map: dict[tuple[str, str], list[int]] = {}
+    if ising_mode == "hybrid":
+        for ev in events_56 + events_93:
+            if ev.event_id in loom_bits_map:
+                seed_bits_map[(ev.event_id, "thrust_2d")] = loom_bits_map[ev.event_id]
+
+    suite_stats = qi.run_lhc_ising_suite_with_stats(
+        events_by_formulation=events_by_form,
+        solvers=solvers,
+        qualities=qualities,
+        is_maxcut_gpu=is_gpu,
+        out_jsonl=ising_jsonl,
+        seed=int(args.seed),
+        warmup=True,
+        workers=int(args.ising_workers),
+        bls_time_limit=bls_time_limit,
+        time_limit_s=min(60.0, float(args.timeout_s)),
+        seed_bits_map=seed_bits_map if seed_bits_map else None,
+        progress=True,
+        progress_label="L4-Ising",
+        stage="L4",
+    )
+
+    all_rows = qi.deduplicate_ising_rows(suite_stats["rows"])
+    ok_rows = [r for r in all_rows if r.get("status") == "ok"]
+
+    # Build per-event Track B (thrust_2d) comparison table across 15Q/56Q/93Q
+    comparison_rows: list[dict[str, Any]] = []
+    all_t2_pairs = events_by_form["thrust_2d"]
+    for ev, ref in all_t2_pairs:
+        ev_rows = [r for r in ok_rows if r["event_id"] == ev.event_id and r["formulation"] == "thrust_2d"]
+        if not ev_rows:
+            continue
+        W_t2 = build_event_weights(ev, "thrust_2d")
+        t_opt = float(ref["thrust_opt"])
+        c_opt = float(ref["cut_opt"])
+        akt = cluster_antikt_exclusive_2jet(ev, R=0.4, thrust_opt=t_opt, mode="transverse", W_eval=W_t2, cut_opt=c_opt)
+
+        pure_ising = [r for r in ev_rows if not r.get("is_hybrid_refined")]
+        best_ising = max(pure_ising, key=lambda x: float(x["best_cut"])) if pure_ising else max(ev_rows, key=lambda x: float(x["best_cut"]))
+        hybrid_bls = [r for r in ev_rows if r.get("solver_label") == "hybrid_loom_bls"]
+        seed_bits = loom_bits_map.get(ev.event_id)
+
+        candidates = list(ev_rows)
+        loom_t_ratio = None
+        loom_wall_ms = None
+        loom_r_fac = None
+        if ev.event_id in l3_rows:
+            loom_t_ratio = float(l3_rows[ev.event_id]["loom_t_ratio_best"])
+            loom_wall_ms = float(l3_rows[ev.event_id]["loom_wall_s"]) * 1000.0
+            loom_r_fac = float(l3_rows[ev.event_id]["loom_r_fac"])
+        elif ev.event_id in loom_wall_map:
+            loom_wall_ms = float(loom_wall_map[ev.event_id]) * 1000.0
+
+        seed_cut = None
+        if seed_bits is not None:
+            s_obs = evaluate_single_partition_observables(
+                np.asarray(seed_bits, dtype=np.uint8), ev, thrust_opt=t_opt,
+                mode="transverse", W_eval=W_t2, cut_opt=c_opt,
+            )
+            seed_cut = float(s_obs["cut"])
+            if loom_t_ratio is None:
+                loom_t_ratio = float(s_obs["thrust_ratio"])
+            candidates.append(
+                {
+                    "solver_label": "ghost_loom",
+                    "best_cut": seed_cut,
+                    "r": float(s_obs["r"]),
+                    "thrust_ratio": float(s_obs["thrust_ratio"]),
+                    "heavy_jet_mass_rho": float(s_obs["heavy_jet_mass_rho"]),
+                    "dphi_jj": float(s_obs["dphi_jj"]),
+                    "truth_purity": s_obs["truth_purity"],
+                    "truth_pt_purity": s_obs["truth_pt_purity"],
+                    "best_bits": [int(x) for x in seed_bits],
+                    "wall_time_ms": loom_wall_ms or 0.0,
+                    "status": "ok",
+                }
+            )
+
+        best_hybrid = max(candidates, key=lambda x: float(x["best_cut"]))
+        div = qi.compute_diversity_metrics(candidates, seed_bits=seed_bits)
+
+        # Pick best wall time among each core solver for CSV columns
+        def _best_for_solver(name: str) -> dict[str, Any] | None:
+            sub = [r for r in ev_rows if r.get("solver_label") == name]
+            return max(sub, key=lambda x: float(x["best_cut"])) if sub else None
+
+        r_tfim = _best_for_solver("maxcut_tfim")
+        r_sgs = _best_for_solver("spin_glass_solver")
+        r_bls = _best_for_solver("spin_glass_solver_bls")
+        r_hbls = hybrid_bls[-1] if hybrid_bls else None
+
+        ising_ms = float(best_ising["wall_time_ms"])
+        hybrid_ms = float(r_hbls["wall_time_ms"]) if r_hbls is not None else float(best_hybrid.get("wall_time_ms") or ising_ms)
+        speedup_ising = round(loom_wall_ms / ising_ms, 1) if (loom_wall_ms and ising_ms > 0.0) else None
+        speedup_hybrid = round(loom_wall_ms / hybrid_ms, 1) if (loom_wall_ms and hybrid_ms > 0.0) else None
+
+        comparison_rows.append(
+            {
+                "event_id": ev.event_id,
+                "data_source": ev.source,
+                "nq": int(ev.nq),
+                "thrust_opt": round(t_opt, 6),
+                "loom_r_fac": (round(loom_r_fac, 6) if loom_r_fac is not None else None),
+                "loom_t_ratio_best": (round(loom_t_ratio, 6) if loom_t_ratio is not None else None),
+                "loom_wall_ms": (round(loom_wall_ms, 2) if loom_wall_ms is not None else None),
+                "antikt_t_ratio": round(float(akt["thrust_ratio"]), 6),
+                "antikt_wall_ms": round(float(akt["wall_time_ms"]), 3),
+                "tfim_t_ratio": (round(float(r_tfim["thrust_ratio"]), 6) if r_tfim else None),
+                "tfim_wall_ms": (round(float(r_tfim["wall_time_ms"]), 3) if r_tfim else None),
+                "sgs_t_ratio": (round(float(r_sgs["thrust_ratio"]), 6) if r_sgs else None),
+                "sgs_wall_ms": (round(float(r_sgs["wall_time_ms"]), 3) if r_sgs else None),
+                "sgs_bls_t_ratio": (round(float(r_bls["thrust_ratio"]), 6) if r_bls else None),
+                "sgs_bls_wall_ms": (round(float(r_bls["wall_time_ms"]), 3) if r_bls else None),
+                "hybrid_loom_bls_t_ratio": (round(float(r_hbls["thrust_ratio"]), 6) if r_hbls else None),
+                "hybrid_loom_bls_wall_ms": (round(float(r_hbls["wall_time_ms"]), 3) if r_hbls else None),
+                "best_ising_solver": str(best_ising["solver_label"]),
+                "best_ising_t_ratio": round(float(best_ising["thrust_ratio"]), 6),
+                "best_ising_wall_ms": round(ising_ms, 3),
+                "hybrid_t_ratio": round(float(best_hybrid["thrust_ratio"]), 6),
+                "hybrid_wall_ms": round(hybrid_ms, 3),
+                "hybrid_rho": round(float(best_hybrid["heavy_jet_mass_rho"]), 6),
+                "hybrid_dphi": round(float(best_hybrid["dphi_jj"]), 4),
+                "hybrid_purity": (round(float(best_hybrid["truth_purity"]), 6) if best_hybrid.get("truth_purity") is not None else None),
+                "hybrid_pt_purity": (round(float(best_hybrid["truth_pt_purity"]), 6) if best_hybrid.get("truth_pt_purity") is not None else None),
+                "n_unique_partitions": int(div["n_unique_partitions"]),
+                "mean_hamming_diversity": float(div["mean_hamming_diversity"]),
+                "hamming_vs_loom": div["hamming_best_ising_vs_seed"],
+                "speedup_ising_vs_loom": speedup_ising,
+                "speedup_hybrid_vs_loom": speedup_hybrid,
+            }
+        )
+
+    csv_path = out_dir / "stage_l4_ising_comparison.csv"
+    if comparison_rows:
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(comparison_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(comparison_rows)
+
+    # Audit Track A (kinematic_maxcut) 56Q/93Q cuts vs pure-Python local-search reference
+    track_a_audit: list[dict[str, Any]] = []
+    for ev, ref in events_by_form["kinematic_maxcut"]:
+        sub = [r for r in ok_rows if r["event_id"] == ev.event_id and r["formulation"] == "kinematic_maxcut"]
+        if not sub:
+            continue
+        best_a = max(sub, key=lambda x: float(x["best_cut"]))
+        ref_cut = float(ref["cut_opt"])
+        matched_or_beat = float(best_a["best_cut"]) >= ref_cut - 1e-6 * max(1.0, abs(ref_cut))
+        track_a_audit.append(
+            {
+                "event_id": ev.event_id,
+                "nq": int(ev.nq),
+                "ref_solver": str(ref["ref_solver"]),
+                "ref_cut": round(ref_cut, 4),
+                "ising_best_solver": str(best_a["solver_label"]),
+                "ising_best_cut": round(float(best_a["best_cut"]), 4),
+                "ising_r": round(float(best_a["r"]), 6),
+                "ising_wall_ms": round(float(best_a["wall_time_ms"]), 3),
+                "matched_or_beat_ref": bool(matched_or_beat),
+            }
+        )
+
+    # Aggregates by width and formulation
+    agg_by_nq: dict[str, Any] = {}
+    for nq in (15, 56, 93):
+        sub = [r for r in comparison_rows if int(r["nq"]) == nq]
+        if not sub:
+            continue
+        sp_vals = [float(r["speedup_ising_vs_loom"]) for r in sub if r["speedup_ising_vs_loom"] is not None]
+        loom_ts = [float(r["loom_t_ratio_best"]) for r in sub if r["loom_t_ratio_best"] is not None]
+        h_pur = [float(r["hybrid_pt_purity"]) for r in sub if r["hybrid_pt_purity"] is not None]
+        agg_by_nq[f"{nq}Q"] = {
+            "n_events": len(sub),
+            "mean_best_ising_t_ratio": round(float(np.mean([r["best_ising_t_ratio"] for r in sub])), 6),
+            "mean_best_ising_wall_ms": round(float(np.mean([r["best_ising_wall_ms"] for r in sub])), 3),
+            "mean_hybrid_t_ratio": round(float(np.mean([r["hybrid_t_ratio"] for r in sub])), 6),
+            "mean_antikt_t_ratio": round(float(np.mean([r["antikt_t_ratio"] for r in sub])), 6),
+            "mean_loom_t_ratio": round(float(np.mean(loom_ts)), 6) if loom_ts else None,
+            "mean_hybrid_pt_purity": round(float(np.mean(h_pur)), 6) if h_pur else None,
+            "mean_unique_partitions": round(float(np.mean([r["n_unique_partitions"] for r in sub])), 3),
+            "mean_hamming_diversity": round(float(np.mean([r["mean_hamming_diversity"] for r in sub])), 6),
+            "mean_speedup_ising_vs_loom": round(float(np.mean(sp_vals)), 1) if sp_vals else None,
+        }
+
+    solver_agg: list[dict[str, Any]] = []
+    for form in ("thrust_2d", "kinematic_maxcut"):
+        for nq in (15, 56, 93):
+            labels = sorted({str(r["solver_label"]) for r in ok_rows if r["formulation"] == form and int(r["nq"]) == nq})
+            for lbl in labels:
+                sub = [r for r in ok_rows if r["formulation"] == form and int(r["nq"]) == nq and r["solver_label"] == lbl]
+                if not sub:
+                    continue
+                solver_agg.append(
+                    {
+                        "formulation": form,
+                        "nq": nq,
+                        "solver_label": lbl,
+                        "n_runs": len(sub),
+                        "mean_r": round(float(np.mean([r["r"] for r in sub])), 6),
+                        "mean_t_ratio": round(float(np.mean([r["thrust_ratio"] for r in sub])), 6),
+                        "mean_wall_ms": round(float(np.mean([r["wall_time_ms"] for r in sub])), 3),
+                        "used_gpu_any": any(bool(r.get("used_gpu")) for r in sub),
+                    }
+                )
+
+    parquet_path = qi.consolidate_ising_parquet(ising_jsonl, ising_parquet, deduplicate=True)
+    raw_ising = wk.load_jsonl(ising_jsonl)
+    n_ref_match = sum(1 for x in track_a_audit if x["matched_or_beat_ref"])
+
+    summary = {
+        "stage": "L4",
+        "ising_mode": ising_mode,
+        "event_topology": args.event_topology,
+        "solvers": list(solvers),
+        "qualities": list(qualities),
+        "bls_time_limit_s": bls_time_limit,
+        "is_gpu_requested": is_gpu,
+        "workers_used": int(suite_stats["workers_used"]),
+        "batch_wall_s": float(suite_stats["batch_wall_s"]),
+        "parallel_speedup": float(suite_stats["parallel_speedup"]),
+        "telemetry_raw_rows": len(raw_ising),
+        "telemetry_dedup_rows": len(all_rows),
+        "parquet_path": str(parquet_path),
+        "aggregates_by_nq": agg_by_nq,
+        "solver_aggregates": solver_agg,
+        "track_a_ref_audit": track_a_audit,
+        "track_a_matched_or_beat": f"{n_ref_match}/{len(track_a_audit)}",
+        "comparison_rows": comparison_rows,
+    }
+    _write_json(out_dir / "stage_l4_ising_summary.json", summary)
+    print(
+        f"[L4] Parquet: {parquet_path} ({len(all_rows)} dedup / {len(raw_ising)} raw rows) | "
+        f"Track A vs ref: {n_ref_match}/{len(track_a_audit)}",
+        flush=True,
+    )
+    for k, v in agg_by_nq.items():
+        print(
+            f"[L4 {k}] Ising T/T*={v['mean_best_ising_t_ratio']:.4f} ({v['mean_best_ising_wall_ms']:.1f}ms) "
+            f"| Hybrid T/T*={v['mean_hybrid_t_ratio']:.4f} | anti-kT={v['mean_antikt_t_ratio']:.4f} "
+            f"| uniq={v['mean_unique_partitions']:.2f} div={v['mean_hamming_diversity']:.4f} "
+            f"| speedup={v['mean_speedup_ising_vs_loom']}x",
+            flush=True,
+        )
+
+    if not args.no_plots:
+        import plot_lhc_jet_frontier as plt_lhc  # noqa: PLC0415
+
+        figs = plt_lhc.generate_all_figures(out_dir)
+        print(f"[L4] Generated {len(figs)} figure(s): {[Path(f).name for f in figs]}", flush=True)
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Deep-Circuit Partitioned LR-QAOA LHC Jet Clustering Coordinator.")
-    p.add_argument("--stage", choices=("L0", "L1", "L2", "L3", "all"), default="all")
+    p.add_argument("--stage", choices=("L0", "L1", "L2", "L3", "L4", "all"), default="all")
     p.add_argument("--track", choices=("quick", "fast", "full"), default="fast")
     p.add_argument("--data-source", choices=("auto", "jetnet", "sim_dijet", "cms"), default="auto")
     p.add_argument("--event-topology", choices=("clean_dijet", "isr_3jet"), default="clean_dijet")
@@ -934,11 +1305,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--no-plots", action="store_true")
+    p.add_argument("--ising-mode", choices=("off", "benchmark", "hybrid", "fast_only"), default="off")
+    p.add_argument(
+        "--enable-pyqrackising",
+        action="store_true",
+        help="Convenience alias that promotes --ising-mode off to hybrid.",
+    )
+    p.add_argument(
+        "--ising-solvers",
+        type=str,
+        default="spin_glass_solver,maxcut_tfim,spin_glass_solver_bls",
+    )
+    p.add_argument("--ising-qualities", type=str, default="")
+    p.add_argument("--ising-bls-time-s", type=float, default=0.15)
+    p.add_argument("--ising-workers", type=int, default=0)
     return p
 
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.enable_pyqrackising and args.ising_mode == "off":
+        args.ising_mode = "hybrid"
+    if args.stage == "L4" and args.ising_mode == "off":
+        args.ising_mode = "benchmark"
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "telemetry_lhc_jet.jsonl"
@@ -949,19 +1339,28 @@ def main() -> int:
     print(
         f"LHC Frontier Coordinator | stage={args.stage} track={args.track} "
         f"source={args.data_source} topology={args.event_topology} "
-        f"seam_cap={args.seam_theta_cap} gpu_mode={args.gpu_mode} "
-        f"detected_gpus={n_gpus} vram={vram_gib} cpus={os.cpu_count()}",
+        f"seam_cap={args.seam_theta_cap} ising_mode={args.ising_mode} "
+        f"gpu_mode={args.gpu_mode} detected_gpus={n_gpus} vram={vram_gib} cpus={os.cpu_count()}",
         flush=True,
     )
 
-    if args.stage in ("L0", "all"):
-        run_stage_l0(args, cfg, jsonl_path)
-    if args.stage in ("L1", "all"):
-        run_stage_l1(args, cfg, jsonl_path)
-    if args.stage in ("L2", "all"):
-        run_stage_l2(args, cfg, jsonl_path)
-    if args.stage in ("L3", "all"):
-        run_stage_l3(args, cfg, jsonl_path)
+    if args.stage == "all" and args.ising_mode == "fast_only":
+        print(
+            "[fast_only] Skipping gate-level Stages L0-L3; running Stage L4 PyQrackIsing directly.",
+            flush=True,
+        )
+        run_stage_l4(args, cfg, jsonl_path)
+    else:
+        if args.stage in ("L0", "all"):
+            run_stage_l0(args, cfg, jsonl_path)
+        if args.stage in ("L1", "all"):
+            run_stage_l1(args, cfg, jsonl_path)
+        if args.stage in ("L2", "all"):
+            run_stage_l2(args, cfg, jsonl_path)
+        if args.stage in ("L3", "all"):
+            run_stage_l3(args, cfg, jsonl_path)
+        if args.stage == "L4" or (args.stage == "all" and args.ising_mode != "off"):
+            run_stage_l4(args, cfg, jsonl_path)
 
     assert "pyqrack" not in sys.modules, "Coordinator leaked pyqrack import!"
     print(f"Done. pyqrack in coordinator sys.modules: {'pyqrack' in sys.modules}", flush=True)

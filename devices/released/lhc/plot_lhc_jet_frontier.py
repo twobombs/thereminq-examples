@@ -347,10 +347,160 @@ def plot_fig_l3(out_dir: Path) -> Path | None:
     return dest
 
 
+def plot_fig_l4(out_dir: Path) -> Path | None:
+    l4 = _load_json(out_dir / "stage_l4_ising_summary.json")
+    if l4 is None or not l4.get("comparison_rows"):
+        return None
+    comp = l4["comparison_rows"]
+    s_agg = l4.get("solver_aggregates", [])
+    agg_nq = l4.get("aggregates_by_nq", {})
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 9.2))
+    fig.suptitle(
+        f"Stage L4: PyQrackIsing Speedup & Hybrid Diversification (mode={l4.get('ising_mode', 'hybrid')})",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    # Panel 1: Wall-time comparison (log-scale ms) across 15Q / 56Q / 93Q
+    ax = axes[0, 0]
+    nqs = sorted({int(r["nq"]) for r in comp})
+    x = np.arange(len(nqs))
+    series = [
+        ("maxcut_tfim", "tfim_wall_ms", PALETTE["accent"]),
+        ("spin_glass_solver", "sgs_wall_ms", PALETTE["exact"]),
+        ("spin_glass_solver_bls", "sgs_bls_wall_ms", PALETTE["loom"]),
+        ("Hybrid Loom+BLS", "hybrid_loom_bls_wall_ms", PALETTE["neg"]),
+        ("anti-kT R=0.4", "antikt_wall_ms", PALETTE["antikt"]),
+        ("Ghost Loom", "loom_wall_ms", PALETTE["decoupled"]),
+    ]
+    active_series = []
+    for label, key, color in series:
+        vals = []
+        has_any = False
+        for nq in nqs:
+            sub = [float(r[key]) for r in comp if int(r["nq"]) == nq and r.get(key) is not None and float(r[key]) > 0.0]
+            if sub:
+                vals.append(float(np.mean(sub)))
+                has_any = True
+            else:
+                vals.append(0.0)
+        if has_any:
+            active_series.append((label, vals, color))
+    if active_series:
+        w = 0.78 / len(active_series)
+        for i, (label, vals, color) in enumerate(active_series):
+            offset = (i - (len(active_series) - 1) / 2.0) * w
+            ax.bar(x + offset, vals, w, label=label, color=color)
+        ax.set_yscale("log")
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{nq}Q" for nq in nqs], fontsize=9)
+        ax.legend(fontsize=7, loc="upper left")
+    ax.set_ylabel("Mean Wall Time (ms, log scale)")
+    ax.set_title("Wall-Time Comparison (ms vs. s)")
+    ax.grid(True, axis="y", alpha=0.3, which="both")
+
+    # Panel 2: Exact Thrust Ratio T/T* across widths (Track B)
+    ax = axes[0, 1]
+    t_series = [
+        ("anti-kT R=0.4", "antikt_t_ratio", PALETTE["antikt"]),
+        ("Ghost Loom", "loom_t_ratio_best", PALETTE["decoupled"]),
+        ("spin_glass_solver", "sgs_t_ratio", PALETTE["exact"]),
+        ("spin_glass_solver_bls", "sgs_bls_t_ratio", PALETTE["loom"]),
+        ("Hybrid Best", "hybrid_t_ratio", PALETTE["neg"]),
+    ]
+    active_t = []
+    for label, key, color in t_series:
+        vals = []
+        has_any = False
+        for nq in nqs:
+            sub = [float(r[key]) for r in comp if int(r["nq"]) == nq and r.get(key) is not None]
+            if sub:
+                vals.append(float(np.mean(sub)))
+                has_any = True
+            else:
+                vals.append(np.nan)
+        if has_any:
+            active_t.append((label, vals, color))
+    if active_t:
+        w = 0.78 / len(active_t)
+        all_valid = [v for _, vs, _ in active_t for v in vs if np.isfinite(v)]
+        for i, (label, vals, color) in enumerate(active_t):
+            offset = (i - (len(active_t) - 1) / 2.0) * w
+            plot_vals = [v if np.isfinite(v) else 0.0 for v in vals]
+            ax.bar(x + offset, plot_vals, w, label=label, color=color)
+        ax.axhline(1.0, color="black", linestyle="--", linewidth=1.0, label="Exact T*")
+        lo = max(0.0, (min(all_valid) - 0.04) if all_valid else 0.8)
+        ax.set_ylim(lo, 1.015)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{nq}Q" for nq in nqs], fontsize=9)
+        ax.legend(fontsize=7, loc="lower left")
+    ax.set_ylabel("Mean Thrust Ratio T / T*")
+    ax.set_title("Track B: Exact Thrust Ratio Comparison")
+    ax.grid(True, axis="y", alpha=0.3)
+
+    # Panel 3: Track A (kinematic_maxcut) approximation ratio r
+    ax = axes[1, 0]
+    ta = [r for r in s_agg if r.get("formulation") == "kinematic_maxcut"]
+    if ta:
+        ta_nqs = sorted({int(r["nq"]) for r in ta})
+        ta_labels = sorted({str(r["solver_label"]) for r in ta})
+        xt = np.arange(len(ta_nqs))
+        wt = 0.75 / max(1, len(ta_labels))
+        c_list = [PALETTE["accent"], PALETTE["exact"], PALETTE["loom"], PALETTE["neg"]]
+        for i, lbl in enumerate(ta_labels):
+            vals = []
+            for nq in ta_nqs:
+                m = [r["mean_r"] for r in ta if int(r["nq"]) == nq and r["solver_label"] == lbl]
+                vals.append(float(m[0]) if m else 0.0)
+            offset = (i - (len(ta_labels) - 1) / 2.0) * wt
+            ax.bar(xt + offset, vals, wt, label=lbl, color=c_list[i % len(c_list)])
+        ax.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
+        all_ta = [float(r["mean_r"]) for r in ta]
+        ax.set_ylim(max(0.0, min(all_ta) - 0.06), 1.03)
+        ax.set_xticks(xt)
+        ax.set_xticklabels([f"{nq}Q" for nq in ta_nqs], fontsize=9)
+        ax.legend(fontsize=7, loc="lower left")
+    ax.set_ylabel("Mean Approximation Ratio r")
+    ax.set_title("Track A: Kinematic Max-Cut vs. Reference")
+    ax.grid(True, axis="y", alpha=0.3)
+
+    # Panel 4: Solution Diversification & Hybrid pT-Weighted Truth Purity
+    ax = axes[1, 1]
+    nq_keys = [f"{nq}Q" for nq in nqs if f"{nq}Q" in agg_nq]
+    if nq_keys:
+        xd = np.arange(len(nq_keys))
+        uniq = [float(agg_nq[k].get("mean_unique_partitions", 0.0)) for k in nq_keys]
+        pur = [
+            float(agg_nq[k]["mean_hybrid_pt_purity"])
+            if agg_nq[k].get("mean_hybrid_pt_purity") is not None
+            else 0.0
+            for k in nq_keys
+        ]
+        b1 = ax.bar(xd - 0.18, uniq, 0.35, color=PALETTE["loom"], label="Unique partitions / evt")
+        ax.set_xticks(xd)
+        ax.set_xticklabels(nq_keys, fontsize=9)
+        ax.set_ylabel("Mean Unique Canonical Partitions", color=PALETTE["loom"])
+        ax.grid(True, axis="y", alpha=0.3)
+        ax2 = ax.twinx()
+        b2 = ax2.bar(xd + 0.18, pur, 0.35, color=PALETTE["exact"], label="Hybrid pT purity")
+        ax2.set_ylabel("Mean pT-Weighted Truth Purity", color=PALETTE["exact"])
+        ax2.set_ylim(0.5, 1.04)
+        handles = [b1, b2]
+        ax.legend(handles, [h.get_label() for h in handles], fontsize=7, loc="upper left")
+    ax.set_title("Ensemble Diversification & Truth Purity")
+
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+    dest = out_dir / "fig_l4_pyqrackising_speedup.png"
+    fig.savefig(dest, dpi=150)
+    plt.close(fig)
+    return dest
+
+
 def generate_all_figures(out_dir: Path | str) -> list[str]:
     d = Path(out_dir)
     out: list[str] = []
-    for fn in (plot_fig_l0, plot_fig_l1, plot_fig_l2, plot_fig_l3):
+    for fn in (plot_fig_l0, plot_fig_l1, plot_fig_l2, plot_fig_l3, plot_fig_l4):
         p = fn(d)
         if p is not None:
             out.append(str(p))

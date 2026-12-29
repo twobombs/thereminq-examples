@@ -24,10 +24,11 @@ A 5–50 second GPU statevector simulator is **not** intended for the real-time 
 | [`lhc_partition.py`](./lhc_partition.py) | Gauge-fixing anchor selection (`leading_pt` and stratified 5-anchor selector), absolute-weight spectral + multi-pass Kernighan-Lin partitioning (`abs_weight_kl`), `signed_kl` / `sequential` ablations, static seam-degree / adaptive $\Delta_{\text{eff}}$ helpers (`compute_seam_safe_delta`), and strict dual-weight edge triage (`W_eval` & `W_evo` conservation asserted within `1e-12`) |
 | [`lhc_loom_engine.py`](./lhc_loom_engine.py) | Lazy-import PyQrack Ghost Loom engine (`lhc_loom_fwd`, `lhc_loom_sc`, `exact_monolithic`): gates evolve on `W_evo` with optional event-adaptive `seam_theta_cap` (default `2.6 rad`), while factorized energy $\langle C \rangle_{\text{fac}}$, random baseline, and shot observables score strictly against exact unnormalized `W_eval` and 4-momenta |
 | [`worker_lhc_loom.py`](./worker_lhc_loom.py) | Isolated subprocess dispatcher with `JSON_SENTINEL` parsing (immune to OpenCL stdout banners), auto-CPU routing for patches $\le 16\text{Q}$, atomic JSONL telemetry, deduplication (keyed including `seam_theta_cap`), and Parquet consolidation |
-| [`run_lhc_jet_frontier.py`](./run_lhc_jet_frontier.py) | Stages **L0–L3** coordinator CLI (`--stage`, `--track`, `--data-source`, `--event-topology`, `--weight-compression`, `--seam-theta-cap`, `--delta-*`, `--gpu-mode`, `--resume`) |
-| [`plot_lhc_jet_frontier.py`](./plot_lhc_jet_frontier.py) | Matplotlib (`Agg`) renderer producing Figures L0–L3 (`fig_l0_calibration.png` through `fig_l3_antikt_head_to_head.png`) |
-| [`test_lhc_jet_frontier.py`](./test_lhc_jet_frontier.py) | 12-check unit + live PyQrack subprocess test suite (includes adaptive seam-cap & `isr_3jet` verification) |
-| [`lhc_jet_clustering_colab.ipynb`](./lhc_jet_clustering_colab.ipynb) | Turnkey Colab/Jupyter notebook with interactive Cell 0 `#@param` toggles (`EVENT_TOPOLOGY`, `SEAM_THETA_CAP`, `WEIGHT_COMPRESSION`, `DOWNLOAD_JETNET`; plain-text Colab link, locally printable) |
+| [`lhc_ising.py`](./lhc_ising.py) | Optional strictly isolated `PyQrackIsing` module (`spin_glass_solver`, `maxcut_tfim`, `spin_glass_solver_bls`, `bls_refine`; never imports `pyqrack`): always uses `is_spin_glass=False`, normalizes matrices to kernel dtype with exact `float64` forward/reversed verification & OpenCL CPU fallback, computes $\mathbb{Z}_2$-invariant Hamming diversity, and supports hybrid Ghost Loom + BLS refinement |
+| [`run_lhc_jet_frontier.py`](./run_lhc_jet_frontier.py) | Stages **L0–L4** coordinator CLI (`--stage`, `--track`, `--data-source`, `--event-topology`, `--weight-compression`, `--seam-theta-cap`, `--delta-*`, `--gpu-mode`, `--ising-mode`, `--enable-pyqrackising`, `--ising-solvers`, `--ising-qualities`, `--ising-bls-time-s`, `--ising-workers`, `--resume`) |
+| [`plot_lhc_jet_frontier.py`](./plot_lhc_jet_frontier.py) | Matplotlib (`Agg`) renderer producing Figures L0–L4 (`fig_l0_calibration.png` through `fig_l4_pyqrackising_speedup.png`) |
+| [`test_lhc_jet_frontier.py`](./test_lhc_jet_frontier.py) | 14-check unit + live PyQrack subprocess + `PyQrackIsing` test suite (includes adaptive seam-cap, `isr_3jet`, `bls_refine`, ensemble diversity, and Figure L4 verification) |
+| [`lhc_jet_clustering_colab.ipynb`](./lhc_jet_clustering_colab.ipynb) | Turnkey Colab/Jupyter notebook with interactive Cell 0 `#@param` toggles (`EVENT_TOPOLOGY`, `SEAM_THETA_CAP`, `WEIGHT_COMPRESSION`, `DOWNLOAD_JETNET`, `ISING_MODE`, `ISING_SOLVERS`, `ISING_QUALITIES`, `ISING_BLS_TIME_S`, `RUN_STAGE_L4`; plain-text Colab link, locally printable) |
 
 ---
 
@@ -84,39 +85,53 @@ Stage L1 revealed a clean 100% split directly at $\theta_{\text{seam}}^{\max} = 
 
 ---
 
-## Validation Protocol (Stages L0–L3)
+## Validation Protocol (Stages L0–L4)
 
 | Stage | Scope & Widths | Key Controls & Deliverables |
 | :--- | :--- | :--- |
 | **L0: Exact Calibration** | `15Q`, `p in {3, 5, 10, 20, 50}` | Track A & Track B vs. exact $2^{14}$ brute-force; Gate A anchor-shift decay ($\le 1/15$); Gate B $-\gamma_k$ control ($r_{\text{eff}} \le 0$); exact 2D/3D Thrust & `kT` solver checks |
 | **L1: Ultra-Deep Frontier** | `56Q` (`3x19Q` GPU / `4x14Q` CPU) & `93Q` (`4x23Q` GPU / `6x16Q` CPU), `p = 3 -> 200` | Ghost Loom ($\lambda=1$) vs. decoupled ($\lambda=0$), monotonicity, decoupled ceiling breakout, peak seam angle $\theta_{\text{seam}}^{\max}$ (capped at `2.6 rad` by default) |
 | **L2: Coherent Controls** | `56Q 4x14Q` & `93Q 6x16Q` at `p = 50` | Deep $-\gamma_k$ collapse on Track A & B; 5-anchor invariance (`leading_pt` through `soft_particle`); `abs_weight_kl` vs. `signed_kl` vs. `sequential`, `max_norm` vs. `rms_tanh`, and capped vs. uncapped (`seam_theta_cap=0.0`) ablations |
-| **L3: Collider Head-to-Head** | `56Q` & `93Q` vs. `anti-kT` ($R=0.4$) | Paired comparison on $T/T^*$, heavy-jet mass $\rho$, $\Delta\phi_{jj}$, count & $p_T$-weighted truth hemisphere purity; deduplicated Parquet + Figures L0–L3 |
+| **L3: Collider Head-to-Head** | `56Q` & `93Q` vs. `anti-kT` ($R=0.4$) | Paired comparison on $T/T^*$, heavy-jet mass $\rho$, $\Delta\phi_{jj}$, count & $p_T$-weighted truth hemisphere purity; deduplicated Parquet + Figures L0–L3 + exported `loom_best_bits_by_event` |
+| **L4: Optional `PyQrackIsing`** | `15Q`, `56Q`, `93Q` (`off` / `benchmark` / `hybrid` / `fast_only`) | Multi-solver speedup (`maxcut_tfim`, `spin_glass_solver`, `spin_glass_solver_bls`) + hybrid Ghost Loom + `bls_refine` (`is_spin_glass=False` on both Track A & Track B), $\mathbb{Z}_2$-invariant Hamming diversity, Track A reference audit, `telemetry_lhc_ising.parquet` + Figure L4 |
 
 ---
 
 ## Verified Local CPU Regression Checks
 
-- **12-check test suite (`test_lhc_jet_frontier.py`):** **12/12 PASS** (`pyqrack` absent from coordinator; 2Q `RZZ`/`RZ` negative-angle parity `diff = 0.0`; `93Q` exact 2D Thrust `0.6 ms`, 3D Thrust `29.6 ms`; `abs_weight_kl` `0.857 >= signed_kl` `0.576`; Check 9 `15Q 3x5Q p=10 d=0.50`: `+gamma r_fac = 0.8717, r_eff = 0.829`, `-gamma r_eff = -0.286`; **Check 11** adaptive seam cap throttled `signed_kl` `d_max=3.76` to `d_eff=0.3454`, keeping live `theta_seam_max = 2.247 <= 2.600 rad`; **Check 12** `isr_3jet` dropped `anti-kT R=0.4` below `0.99` on 2/5 events, min **`0.9491`**).
+- **14-check test suite (`test_lhc_jet_frontier.py`):** **14/14 PASS** (`pyqrack` absent from coordinator and `lhc_ising`; 2Q `RZZ`/`RZ` negative-angle parity `diff = 0.0`; `93Q` exact 2D Thrust `0.6 ms`, 3D Thrust `31.7 ms`; `abs_weight_kl` `0.857 >= signed_kl` `0.576`; Check 9 `15Q 3x5Q p=10 d=0.50`: `+gamma r_fac = 0.8717, r_eff = 0.829`, `-gamma r_eff = -0.286`; **Check 11** adaptive seam cap throttled `signed_kl` `d_max=3.76` to `d_eff=0.3454`, keeping live `theta_seam_max = 2.247 <= 2.600 rad`; **Check 12** `isr_3jet` dropped `anti-kT R=0.4` below `0.99` on 2/5 events, min **`0.9491`**; **Check 13** `PyQrackIsing` `56Q isr_3jet bls_refine T/T* = 1.00000` in `150.6 ms`; **Check 14** ensemble diversity `unique=3, div=0.2964`, `gain_T/T* = +0.7906`, Parquet dedup & Figure L4 smoke test).
 - **`clean_dijet` quick CPU campaign (`sim_dijet`, `p = 3 -> 50/200`, 250 shots, `max_norm`):** Gate A `max|dr| = 0.001282` (**PASS**), Gate B `-0.276` (**PASS**), `56Q 4x14Q p=200` `r_fac = 0.9547` (`T/T* = 0.9763`, **lift `+0.0771`**), `93Q 6x16Q p=50` `r_fac = 0.8800` (`T/T* = 0.9381`, **lift `+0.0722`**), Stage L2 deep $-\gamma_k$ **PASS** across all 4 Track A/B controls.
-- **`isr_3jet` quick CPU Stage L3 (`sim_isr3j`, `p = 50`, 250 shots, `seam_theta_cap = 2.6`):** `56Q` `Loom T/T* = 0.9859` (`pT`-purity `0.9911`, `rho = 0.0571` vs. exact `0.0495`) vs. `anti-kT = 0.9970` (`purity = 0.9821`); `93Q` `Loom T/T* = 0.9548` vs. `anti-kT = 0.9975` (`purity = 0.9839`).
+- **End-to-end `isr_3jet` hybrid L0–L4 CPU verification (`sim_isr3j`, `p = 50/200`, 250 shots, `seam_theta_cap = 2.6`, `--ising-mode hybrid --ising-qualities 2`):**
+  - Stages L0–L2: Gate A `max|dr| = 0.000604` (**PASS**), Gate B `max r_eff = -0.3300` (**PASS**), Stage L1 `56Q p=200` loom lift **`+0.0939`**, `93Q p=50` loom lift **`+0.1487`** (mean, mono=True), Stage L2 deep $-\gamma_k$ **PASS** across all 4 Track A/B controls, 5-anchor `std = 0.0435`.
+  - Stage L4 (`34 dedup / 34 raw` Parquet rows, `3.05 s` total, Track A vs. local-search ref: **`5/5`**):
+    - `15Q`: `PyQrackIsing` **`T/T* = 1.0000`** (`11.7 ms`, **`105.3x`** vs. Ghost Loom).
+    - `56Q`: `PyQrackIsing` **`T/T* = 1.0000`** (`3.5 ms`, **`3,141.9x`** vs. Ghost Loom `p=50`), `Hybrid = 1.0000` vs. `anti-kT = 0.9970` / Ghost Loom `0.9846` (`uniq = 3.00`, `div = 0.1696`).
+    - `93Q`: `PyQrackIsing` **`T/T* = 1.0000`** (`11.3 ms`, **`3,813.5x`** vs. Ghost Loom `p=50`), `Hybrid = 1.0000` vs. `anti-kT = 0.9975` / Ghost Loom `0.9552` (`uniq = 3.00`, `div = 0.2215`); `hybrid_loom_bls` lifted Ghost Loom's `93Q` best shot to `T/T* = 1.0000` in `151.0 ms`.
+- **`isr_3jet` `fast_only` screening run (`--ising-mode fast_only`):** Skipped L0–L3 cleanly and completed `30` tasks in **`4.09 s`** (Track A `5/5`, `56Q`/`93Q` `T/T* = 1.0000`).
+- **Backward-compat `--ising-mode off` Stage L0 check:** Zero regression (`Gate A max|dr| = 0.001283`, `Gate B max r_eff = -0.3140`).
 
 ---
 
 ## Quick CLI Usage
 
 ```bash
-# Run 12-check unit & live PyQrack subprocess suite
+# Run 14-check unit, live PyQrack subprocess & PyQrackIsing suite
 python devices/released/lhc/test_lhc_jet_frontier.py
 
-# Fast local CPU smoke test (Stages L0-L3, synthetic 3-jet ISR stress topology)
+# Fast local CPU smoke test (Stages L0-L4, hybrid PyQrackIsing diversification)
 python devices/released/lhc/run_lhc_jet_frontier.py \
   --stage all --track quick --data-source sim_dijet --event-topology isr_3jet \
-  --seam-theta-cap 2.6 --gpu-mode cpu --shots 250
+  --seam-theta-cap 2.6 --gpu-mode cpu --shots 250 \
+  --ising-mode hybrid --ising-qualities 2
 
-# Full GPU frontier on authentic JetNet150 top-quark jets (p = 3 -> 200, seam-safe)
+# Millisecond PyQrackIsing collider screening (skips gate-level L0-L3)
+python devices/released/lhc/run_lhc_jet_frontier.py \
+  --stage all --track quick --data-source sim_dijet --event-topology isr_3jet \
+  --gpu-mode cpu --ising-mode fast_only --ising-qualities 2
+
+# Full GPU frontier on authentic JetNet150 top-quark jets (p = 3 -> 200, seam-safe + hybrid L4)
 python devices/released/lhc/run_lhc_jet_frontier.py \
   --stage all --track fast --data-source jetnet --jetnet-flavor t \
   --event-topology isr_3jet --seam-theta-cap 2.6 \
-  --download-jetnet --gpu-mode single --shots 1000 --resume
+  --enable-pyqrackising --download-jetnet --gpu-mode single --shots 1000 --resume
 ```
