@@ -136,6 +136,44 @@ def _capacity_assign(X: np.ndarray, centers: np.ndarray, sizes: list[int]) -> li
     return labels
 
 
+def auto_plan_n_patches(
+    nq: int,
+    gpu_mode: str = "single",
+    vram_gib: float | None = None,
+    max_patch_qb: int = 0,
+) -> tuple[int, int]:
+    """Auto-select (n_patches, target_patch_qb) for arbitrary full-event qubit counts."""
+    n = int(nq)
+    if n <= 1:
+        return 1, 1
+    n_active = n - 1
+    if int(max_patch_qb) > 0:
+        target_qb = max(4, min(int(max_patch_qb), n_active))
+    elif str(gpu_mode).strip().lower() == "cpu":
+        if n <= 16:
+            target_qb = n_active
+        elif n <= 60:
+            target_qb = 14
+        elif n <= 100:
+            target_qb = 16
+        elif n <= 220:
+            target_qb = 14
+        else:
+            target_qb = 12
+    else:
+        if n <= 60:
+            target_qb = 19
+        elif n <= 100:
+            target_qb = 23
+        elif n <= 320:
+            target_qb = 19 if (vram_gib is None or float(vram_gib) >= 12.0) else 16
+        else:
+            target_qb = 16
+    target_qb = max(1, min(target_qb, n_active))
+    n_patches = max(1, int(math.ceil(float(n_active) / float(target_qb))))
+    return n_patches, target_qb
+
+
 def _spectral_init(
     W_aff: np.ndarray,
     active_nodes: list[int],
@@ -175,7 +213,9 @@ def _spectral_init(
     rng = np.random.default_rng(seed)
     best_labels: list[int] | None = None
     best_score = -float("inf")
-    for _ in range(8):
+    tri_mask = np.triu(np.ones((m, m), dtype=bool), k=1)
+    n_trials = 8 if m <= 200 else 4
+    for _ in range(n_trials):
         centers = _kmeans_pp_init(X, k, rng)
         labels = _capacity_assign(X, centers, sizes)
         for _it in range(10):
@@ -189,12 +229,9 @@ def _spectral_init(
                 break
             labels = new_labels
             centers = new_centers
-        score = 0.0
-        for i in range(m):
-            li = labels[i]
-            for j in range(i + 1, m):
-                if labels[j] == li:
-                    score += float(W_aff[i, j])
+        lab_arr = np.asarray(labels, dtype=np.int32)
+        same_mask = (lab_arr[:, None] == lab_arr[None, :]) & tri_mask
+        score = float(W_aff[same_mask].sum())
         if score > best_score:
             best_score = score
             best_labels = labels
@@ -212,58 +249,68 @@ def _kl_refine(
     patches: list[list[int]],
     max_passes: int = 20,
 ) -> list[list[int]]:
-    """Multi-pass Kernighan-Lin swap refinement maximizing intra-patch sum(W_obj)."""
+    """Vectorized multi-pass Kernighan-Lin swap refinement maximizing intra-patch sum(W_obj)."""
     k = len(patches)
     if k <= 1:
         return [sorted(p) for p in patches]
 
     idx_of = {node: i for i, node in enumerate(active_nodes)}
     loc_patches = [[idx_of[node] for node in p] for p in patches]
+    eff_passes = min(int(max_passes), 12 if k <= 12 else 6)
+    W = np.asarray(W_obj, dtype=np.float64)
 
-    for _ in range(max_passes):
+    for _ in range(eff_passes):
         improved_any = False
         for a in range(k):
             for b in range(a + 1, k):
-                pa = list(loc_patches[a])
-                pb = list(loc_patches[b])
-                locked_a: set[int] = set()
-                locked_b: set[int] = set()
+                pa_arr = np.asarray(loc_patches[a], dtype=np.int64)
+                pb_arr = np.asarray(loc_patches[b], dtype=np.int64)
+                na, nb = pa_arr.size, pb_arr.size
+                n_swaps = min(na, nb)
+                if n_swaps == 0:
+                    continue
+
+                W_ab = W[np.ix_(pa_arr, pb_arr)]
+                if k > 10 and float(np.abs(W_ab).sum()) <= 1e-12:
+                    continue
+
+                W_aa = W[np.ix_(pa_arr, pa_arr)]
+                W_bb = W[np.ix_(pb_arr, pb_arr)]
+                in_a = W_aa.sum(axis=1) - np.diag(W_aa)
+                ex_b = W_ab.sum(axis=1)
+                in_b = W_bb.sum(axis=1) - np.diag(W_bb)
+                ex_a = W_ab.sum(axis=0)
+
+                locked_a = np.zeros(na, dtype=bool)
+                locked_b = np.zeros(nb, dtype=bool)
                 swaps: list[tuple[int, int, float]] = []
 
-                in_a = {u: float(sum(W_obj[u, v] for v in pa if v != u)) for u in pa}
-                ex_b = {u: float(sum(W_obj[u, v] for v in pb)) for u in pa}
-                in_b = {u: float(sum(W_obj[u, v] for v in pb if v != u)) for u in pb}
-                ex_a = {u: float(sum(W_obj[u, v] for v in pa)) for u in pb}
-
-                for _s in range(min(len(pa), len(pb))):
-                    best_gain = -float("inf")
-                    best_pair: tuple[int, int] | None = None
-                    for u in pa:
-                        if u in locked_a:
-                            continue
-                        du = ex_b[u] - in_a[u]
-                        for v in pb:
-                            if v in locked_b:
-                                continue
-                            dv = ex_a[v] - in_b[v]
-                            gain = du + dv - 2.0 * float(W_obj[u, v])
-                            if gain > best_gain:
-                                best_gain = gain
-                                best_pair = (u, v)
-                    if best_pair is None:
+                for _s in range(n_swaps):
+                    da = ex_b - in_a
+                    db = ex_a - in_b
+                    gains = da[:, None] + db[None, :] - 2.0 * W_ab
+                    gains[locked_a, :] = -np.inf
+                    gains[:, locked_b] = -np.inf
+                    flat = int(np.argmax(gains))
+                    ia, ib = divmod(flat, nb)
+                    best_gain = float(gains[ia, ib])
+                    if not np.isfinite(best_gain):
                         break
-                    u_sel, v_sel = best_pair
-                    locked_a.add(u_sel)
-                    locked_b.add(v_sel)
+                    locked_a[ia] = True
+                    locked_b[ib] = True
+                    u_sel = int(pa_arr[ia])
+                    v_sel = int(pb_arr[ib])
                     swaps.append((u_sel, v_sel, best_gain))
-                    for u in pa:
-                        if u not in locked_a:
-                            in_a[u] += float(W_obj[u, v_sel] - W_obj[u, u_sel])
-                            ex_b[u] += float(W_obj[u, u_sel] - W_obj[u, v_sel])
-                    for v in pb:
-                        if v not in locked_b:
-                            in_b[v] += float(W_obj[v, u_sel] - W_obj[v, v_sel])
-                            ex_a[v] += float(W_obj[v, v_sel] - W_obj[v, u_sel])
+
+                    w_au = W_aa[:, ia]
+                    w_av = W_ab[:, ib]
+                    in_a = in_a + (w_av - w_au)
+                    ex_b = ex_b + (w_au - w_av)
+
+                    w_bv = W_bb[:, ib]
+                    w_bu = W_ab[ia, :]
+                    in_b = in_b + (w_bu - w_bv)
+                    ex_a = ex_a + (w_bv - w_bu)
 
                 cum = 0.0
                 best_cum = 0.0
@@ -374,13 +421,14 @@ def partition_lhc_graph(
     event: LHCEvent,
     W_eval: np.ndarray,
     W_evo: np.ndarray,
-    n_patches: int,
+    n_patches: int = 0,
     method: str = "abs_weight_kl",
     anchor: int | None = None,
     anchor_policy: str = "leading_pt",
     max_patch_qb: int | None = None,
     patch_sizes: Sequence[int] | None = None,
     seed: int = 42,
+    gpu_mode: str = "single",
 ) -> LHCPartition:
     """Partition an LHC dense graph into balanced patches with dual-weight conservation."""
     nq = int(event.nq)
@@ -389,6 +437,13 @@ def partition_lhc_graph(
     m = method.strip().lower()
     if m not in VALID_PARTITION_METHODS:
         raise ValueError(f"Unknown partition method '{method}'. Expected one of {VALID_PARTITION_METHODS}.")
+
+    if int(n_patches) <= 0:
+        n_patches, _target_qb = auto_plan_n_patches(
+            nq=nq,
+            gpu_mode=gpu_mode,
+            max_patch_qb=(int(max_patch_qb) if max_patch_qb is not None else 0),
+        )
 
     q0 = select_lhc_anchor(event, W_eval, policy=anchor_policy) if anchor is None else int(anchor)
     if not (0 <= q0 < nq):

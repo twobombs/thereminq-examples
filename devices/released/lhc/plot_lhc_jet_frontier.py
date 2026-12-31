@@ -497,10 +497,171 @@ def plot_fig_l4(out_dir: Path) -> Path | None:
     return dest
 
 
+def plot_fig_l5(out_dir: Path) -> Path | None:
+    l5 = _load_json(out_dir / "stage_l5_full_event_summary.json")
+    if l5 is None or not l5.get("comparison_rows"):
+        return None
+    curves = l5.get("curves", [])
+    comp = l5.get("comparison_rows", [])
+    mem = l5.get("memory_scaling", [])
+    disp = l5.get("flagship_full_event_display")
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 9.6))
+    agg = l5.get("aggregates", {})
+    fig.suptitle(
+        f"Stage L5: Full-Event Single-Circuit Frontier "
+        f"({agg.get('min_nq', '?')}..{agg.get('max_nq', '?')}Q, p_max={agg.get('p_max', '?')})",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    # Panel 1: r_factorized(p) beyond p=200 + lambda=0 marker
+    ax = axes[0, 0]
+    if curves:
+        groups = sorted({(int(c["nq"]), int(c["n_patches"])) for c in curves})
+        color_cycle = [PALETTE["loom"], PALETTE["accent"], PALETTE["exact"], PALETTE["neg"]]
+        for gi, (nq_g, np_g) in enumerate(groups):
+            col = color_cycle[gi % len(color_cycle)]
+            c1 = sorted(
+                [c for c in curves if int(c["nq"]) == nq_g and int(c["n_patches"]) == np_g and float(c["lambda_loom"]) == 1.0],
+                key=lambda x: int(x["p"]),
+            )
+            c0 = sorted(
+                [c for c in curves if int(c["nq"]) == nq_g and int(c["n_patches"]) == np_g and float(c["lambda_loom"]) == 0.0],
+                key=lambda x: int(x["p"]),
+            )
+            if c1:
+                ax.plot(
+                    [int(c["p"]) for c in c1],
+                    [float(c["mean_r_fac"]) for c in c1],
+                    marker="o",
+                    linewidth=2.0,
+                    color=col,
+                    label=f"{nq_g}Q ({np_g}p) Loom L=1",
+                )
+            if c0:
+                ax.scatter(
+                    [int(c["p"]) for c in c0],
+                    [float(c["mean_r_fac"]) for c in c0],
+                    marker="x",
+                    s=65,
+                    color=col,
+                    label=f"{nq_g}Q ({np_g}p) Decoupled L=0",
+                )
+        ax.axvline(200, color="gray", linestyle="--", linewidth=1.0, label="Prior p=200 ceiling")
+        ax.legend(fontsize=7, loc="lower right")
+    else:
+        ax.text(0.5, 0.5, "No Ghost Loom depth curves\n(fast_only mode)", ha="center", va="center", transform=ax.transAxes)
+    ax.set_xlabel("Circuit Depth p")
+    ax.set_ylabel("Mean Factorized Approx Ratio r_fac")
+    ax.set_title("Depth Scaling Past p=200")
+    ax.grid(True, alpha=0.3)
+
+    # Panel 2: T/T* vs full event multiplicity N across Loom / Ising / Hybrid / anti-kT
+    ax = axes[0, 1]
+    rows_sorted = sorted(comp, key=lambda r: int(r["nq"]))
+    nqs = [int(r["nq"]) for r in rows_sorted]
+    x = np.arange(len(rows_sorted))
+    t_series = [
+        ("anti-kT R=0.4", "antikt_t_ratio", PALETTE["antikt"]),
+        ("Ghost Loom", "loom_t_ratio_best", PALETTE["loom"]),
+        ("PyQrackIsing", "best_ising_t_ratio", PALETTE["exact"]),
+        ("Hybrid Loom+BLS", "hybrid_loom_bls_t_ratio", PALETTE["neg"]),
+    ]
+    active_t = []
+    for label, key, color in t_series:
+        vals = [float(r[key]) if r.get(key) is not None else np.nan for r in rows_sorted]
+        if any(np.isfinite(v) for v in vals):
+            active_t.append((label, vals, color))
+    if active_t:
+        w = 0.78 / len(active_t)
+        all_valid = [v for _, vs, _ in active_t for v in vs if np.isfinite(v)]
+        for i, (label, vals, color) in enumerate(active_t):
+            offset = (i - (len(active_t) - 1) / 2.0) * w
+            plot_vals = [v if np.isfinite(v) else 0.0 for v in vals]
+            ax.bar(x + offset, plot_vals, w, label=label, color=color)
+        ax.axhline(1.0, color="black", linestyle="--", linewidth=1.0, label="Ref T*")
+        lo = max(0.0, (min(all_valid) - 0.04) if all_valid else 0.8)
+        ax.set_ylim(lo, 1.015)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{nq}Q" for nq in nqs], fontsize=8, rotation=20 if len(nqs) > 6 else 0)
+        ax.legend(fontsize=7, loc="lower left")
+    ax.set_ylabel("Thrust Ratio T / T*")
+    ax.set_title("Full-Event Global Thrust Ratio")
+    ax.grid(True, axis="y", alpha=0.3)
+
+    # Panel 3: Auto-tiled statevector footprint (MiB) vs monolithic 2^N curve (log10 bytes)
+    ax = axes[1, 0]
+    if mem:
+        ms = sorted(mem, key=lambda r: int(r["nq"]))
+        mnq = np.array([float(r["nq"]) for r in ms])
+        loom_log10 = np.log10(np.maximum(1.0, np.array([float(r["total_sv_mib"]) for r in ms]) * (1024.0 ** 2)))
+        mono_log10 = np.array([float(r["monolithic_log10_bytes"]) for r in ms])
+        ax.plot(mnq, mono_log10, marker="s", linestyle="--", color=PALETTE["neg"], label="Monolithic 16 * 2^N (log10 B)")
+        ax.plot(mnq, loom_log10, marker="o", linewidth=2.0, color=PALETTE["loom"], label="Auto-tiled Ghost Loom (log10 B)")
+        ax.axvline(93, color="gray", linestyle=":", linewidth=1.1, label="Prior 93Q ceiling")
+        for r, lb in zip(ms, loom_log10):
+            ax.annotate(
+                f"{r['n_patches']}x{r['patch_qb']}Q",
+                (float(r["nq"]), float(lb)),
+                textcoords="offset points",
+                xytext=(0, 6),
+                ha="center",
+                fontsize=7,
+            )
+        ax.legend(fontsize=7, loc="upper left")
+    ax.set_xlabel("Full Event Multiplicity N (qubits)")
+    ax.set_ylabel("Statevector Memory (log10 bytes)")
+    ax.set_title("Memory Scaling vs. Monolithic 2^N")
+    ax.grid(True, alpha=0.3)
+
+    # Panel 4: Flagship full-event (eta, phi) collider display with anti-kT diffs
+    ax = axes[1, 1]
+    if disp and disp.get("eta") and disp.get("phi"):
+        eta = np.asarray(disp["eta"], dtype=np.float64)
+        phi = np.asarray(disp["phi"], dtype=np.float64)
+        pt = np.asarray(disp["pt"], dtype=np.float64)
+        b_best = np.asarray(disp["best_bits"], dtype=np.uint8)
+        b_akt = np.asarray(disp["antikt_bits"], dtype=np.uint8)
+        if b_best.size == b_akt.size and np.sum(b_best != b_akt) > b_best.size / 2:
+            b_akt = 1 - b_akt
+        sizes = np.clip(18.0 + 180.0 * (pt / max(float(pt.max()), 1e-6)), 18.0, 220.0)
+        m0 = b_best == 0
+        m1 = b_best == 1
+        ax.scatter(eta[m0], phi[m0], s=sizes[m0], c=PALETTE["exact"], alpha=0.78, label="Hemisphere A")
+        ax.scatter(eta[m1], phi[m1], s=sizes[m1], c=PALETTE["accent"], alpha=0.78, label="Hemisphere B")
+        diff = b_best != b_akt
+        if np.any(diff):
+            ax.scatter(
+                eta[diff],
+                phi[diff],
+                s=sizes[diff] * 1.45,
+                facecolors="none",
+                edgecolors=PALETTE["neg"],
+                linewidths=1.4,
+                label=f"anti-kT diff ({int(np.sum(diff))})",
+            )
+        ax.set_title(
+            f"{disp['event_id']} ({disp['nq']}Q, {disp['n_patches']}x{disp['patch_qb']}Q) | "
+            f"{disp['best_label']} T/T*={disp['best_t_ratio']} vs anti-kT={disp['antikt_t_ratio']}",
+            fontsize=9.5,
+        )
+        ax.legend(fontsize=7, loc="upper right")
+    ax.set_xlabel("Pseudorapidity eta")
+    ax.set_ylabel("Azimuth phi (rad)")
+    ax.grid(True, alpha=0.3)
+
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+    dest = out_dir / "fig_l5_full_event_frontier.png"
+    fig.savefig(dest, dpi=150)
+    plt.close(fig)
+    return dest
+
+
 def generate_all_figures(out_dir: Path | str) -> list[str]:
     d = Path(out_dir)
     out: list[str] = []
-    for fn in (plot_fig_l0, plot_fig_l1, plot_fig_l2, plot_fig_l3, plot_fig_l4):
+    for fn in (plot_fig_l0, plot_fig_l1, plot_fig_l2, plot_fig_l3, plot_fig_l4, plot_fig_l5):
         p = fn(d)
         if p is not None:
             out.append(str(p))

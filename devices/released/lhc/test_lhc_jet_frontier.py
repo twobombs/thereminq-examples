@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -21,7 +22,7 @@ if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
 from lhc_events import generate_sim_dijet_event  # noqa: E402
-from lhc_partition import partition_lhc_graph, select_five_lhc_anchors  # noqa: E402
+from lhc_partition import auto_plan_n_patches, partition_lhc_graph, select_five_lhc_anchors  # noqa: E402
 from lhc_physics import (  # noqa: E402
     analytical_random_stats_matrix,
     build_event_weights,
@@ -493,6 +494,201 @@ def check_autoscaling_planners_and_persistent_pool() -> None:
     )
 
 
+def check_vectorized_antikt_kl_and_blas_loom(unit_only: bool = False) -> None:
+    ev300 = generate_sim_dijet_event(300, event_idx=0, seed=2026)
+    W_eval = build_event_weights(ev300, "thrust_2d")
+    W_evo, _ = compress_evolution_weights(W_eval, cap_sigma=3.5, mode="max_norm")
+    ref300 = solve_exact_transverse_thrust(ev300)
+
+    t0 = time.perf_counter()
+    akt = cluster_antikt_exclusive_2jet(
+        ev300,
+        R=0.4,
+        thrust_opt=float(ref300["thrust_opt"]),
+        mode="transverse",
+        W_eval=W_eval,
+        cut_opt=float(ref300["cut_opt"]),
+    )
+    dt_akt = time.perf_counter() - t0
+    assert dt_akt < 0.5, f"Vectorized anti-kT 300Q too slow: {dt_akt:.3f}s"
+    assert 0.5 <= float(akt["thrust_ratio"]) <= 1.0 + 1e-9
+
+    t1 = time.perf_counter()
+    part = partition_lhc_graph(
+        ev300,
+        W_eval=W_eval,
+        W_evo=W_evo,
+        n_patches=0,
+        method="abs_weight_kl",
+        gpu_mode="cpu",
+    )
+    dt_kl = time.perf_counter() - t1
+    assert dt_kl < 2.0, f"Vectorized abs_weight_kl 300Q too slow: {dt_kl:.3f}s"
+    assert part.exact_abs_weight_fraction > 0.0
+    assert part.n_patches > 1 and max(part.patch_sizes) <= 16
+
+    prune_note = "unit-only"
+    if not unit_only:
+        ev15 = generate_sim_dijet_event(15, event_idx=0, seed=2026)
+        ref15 = solve_exact_transverse_thrust(ev15)
+        base_task = {
+            "stage": "unit_prune",
+            "event": ev15.to_dict(),
+            "formulation": "thrust_2d",
+            "mode": "lhc_loom_fwd",
+            "gpu_mode": "cpu",
+            "n_patches": 3,
+            "p": 15,
+            "delta": 0.50,
+            "weight_compression": "max_norm",
+            "seam_theta_cap": 2.6,
+            "lambda_loom": 1.0,
+            "gamma_sign": 1.0,
+            "shots": 100,
+            "cut_opt": float(ref15["cut_opt"]),
+            "thrust_opt": float(ref15["thrust_opt"]),
+            "gate_prune_tol": 0.0,
+        }
+        r0 = wk.dispatch_lhc_task(base_task, timeout_s=60.0, n_gpus=0)
+        r1 = wk.dispatch_lhc_task({**base_task, "gate_prune_tol": 1e-3}, timeout_s=60.0, n_gpus=0)
+        assert r0.get("status") == "ok" and r1.get("status") == "ok", (r0, r1)
+        assert int(r1.get("n_gates_pruned", 0)) >= 0
+        diff = abs(float(r1["r_factorized"]) - float(r0["r_factorized"]))
+        assert diff < 0.05, f"gate_prune_tol=1e-3 shifted r_fac too far: {diff:.4f}"
+        prune_note = f"pruned={r1.get('n_gates_pruned', 0)} dr={diff:.5f}"
+
+    assert "pyqrack" not in sys.modules
+    print(
+        f"[PASS] 16. Vectorized anti-kT/KL 300Q & BLAS Loom "
+        f"(anti-kT={dt_akt*1000:.1f}ms, KL={dt_kl*1000:.1f}ms, "
+        f"K={part.n_patches} exW={part.exact_abs_weight_fraction:.3f}, {prune_note})"
+    )
+
+
+def check_full_event_scaling_beyond_93q_and_200p(unit_only: bool = False) -> None:
+    import lhc_ising as qi  # noqa: PLC0415
+
+    ev_clean = generate_sim_dijet_event(0, event_idx=0, seed=2026, topology="clean_dijet")
+    ev_isr = generate_sim_dijet_event(0, event_idx=0, seed=2026, topology="isr_3jet")
+    assert ev_clean.nq >= 160, f"Expected clean_dijet full event >= 160Q, got {ev_clean.nq}"
+    assert ev_isr.nq >= 210, f"Expected isr_3jet full event >= 210Q, got {ev_isr.nq}"
+
+    for nq_test in (160, 300, 500):
+        kp_c, qb_c = auto_plan_n_patches(nq_test, gpu_mode="cpu")
+        kp_g, qb_g = auto_plan_n_patches(nq_test, gpu_mode="single", vram_gib=22.5)
+        assert kp_c * qb_c >= nq_test - 1 and kp_g * qb_g >= nq_test - 1
+
+    # Verify PyQrackIsing reaches T/T* >= 0.99 on a >= 160Q full event.
+    ref_clean = solve_exact_transverse_thrust(ev_clean)
+    W_clean = build_event_weights(ev_clean, "thrust_2d")
+    ising_rec = qi.run_lhc_ising_solver(
+        event=ev_clean,
+        formulation="thrust_2d",
+        solver="spin_glass_solver",
+        quality=2,
+        is_maxcut_gpu=False,
+        seed=2026,
+        ref_info=ref_clean,
+        W_eval=W_clean,
+        stage="L5",
+    )
+    assert ising_rec.get("status") == "ok", ising_rec
+    assert float(ising_rec["thrust_ratio"]) >= 0.99, f"Full-event Ising T/T*={ising_rec['thrust_ratio']}"
+
+    loom_note = "unit-only"
+    if not unit_only:
+        ev160 = generate_sim_dijet_event(160, event_idx=0, seed=2026, topology="clean_dijet")
+        ref160 = solve_exact_transverse_thrust(ev160)
+        task160 = {
+            "stage": "unit_full",
+            "event": ev160.to_dict(),
+            "formulation": "thrust_2d",
+            "mode": "lhc_loom_fwd",
+            "gpu_mode": "cpu",
+            "n_patches": 0,
+            "max_patch_qb": 12,
+            "p": 250,
+            "delta": 0.45,
+            "weight_compression": "max_norm",
+            "seam_theta_cap": 2.6,
+            "lambda_loom": 1.0,
+            "gamma_sign": 1.0,
+            "shots": 200,
+            "cut_opt": float(ref160["cut_opt"]),
+            "thrust_opt": float(ref160["thrust_opt"]),
+        }
+        t0 = time.perf_counter()
+        rec160 = wk.dispatch_lhc_task(task160, timeout_s=120.0, n_gpus=0)
+        wall160 = time.perf_counter() - t0
+        assert rec160.get("status") == "ok", rec160
+        assert float(rec160["r_factorized"]) > 0.7, rec160
+        assert float(rec160["theta_seam_max"]) <= 2.6 + 1e-3, rec160
+        assert float(rec160["total_sv_mib"]) < 5.0, rec160
+        loom_note = (
+            f"Loom 160Q p=250: K={rec160['n_patches']} r_fac={rec160['r_factorized']:.4f} "
+            f"th={rec160['theta_seam_max']:.3f} sv={rec160['total_sv_mib']:.2f}MiB wall={wall160:.2f}s"
+        )
+
+    # Smoke test plot_fig_l5 on synthetic summary JSON.
+    with tempfile.TemporaryDirectory() as td:
+        out_d = Path(td)
+        synth = {
+            "stage": "L5",
+            "aggregates": {"min_nq": 160, "max_nq": 240, "p_max": 250},
+            "curves": [
+                {"nq": 160, "n_patches": 14, "lambda_loom": 1.0, "p": 50, "mean_r_fac": 0.72},
+                {"nq": 160, "n_patches": 14, "lambda_loom": 1.0, "p": 250, "mean_r_fac": 0.91},
+                {"nq": 160, "n_patches": 14, "lambda_loom": 0.0, "p": 250, "mean_r_fac": 0.80},
+            ],
+            "memory_scaling": [
+                {"event_id": "e160", "nq": 160, "n_patches": 14, "patch_qb": 12, "total_sv_mib": 0.875, "monolithic_log10_bytes": 49.4},
+                {"event_id": "e240", "nq": 240, "n_patches": 20, "patch_qb": 12, "total_sv_mib": 1.25, "monolithic_log10_bytes": 73.5},
+            ],
+            "comparison_rows": [
+                {
+                    "event_id": "e160",
+                    "nq": 160,
+                    "antikt_t_ratio": 0.985,
+                    "loom_t_ratio_best": 0.991,
+                    "best_ising_t_ratio": 1.0,
+                    "hybrid_loom_bls_t_ratio": 1.0,
+                },
+                {
+                    "event_id": "e240",
+                    "nq": 240,
+                    "antikt_t_ratio": 0.978,
+                    "loom_t_ratio_best": 0.989,
+                    "best_ising_t_ratio": 1.0,
+                    "hybrid_loom_bls_t_ratio": 1.0,
+                },
+            ],
+            "flagship_full_event_display": {
+                "event_id": "e240",
+                "nq": 240,
+                "n_patches": 20,
+                "patch_qb": 12,
+                "eta": [float(x) for x in ev_isr.eta],
+                "phi": [float(x) for x in ev_isr.phi],
+                "pt": [float(x) for x in ev_isr.pt],
+                "best_bits": [int(i % 2) for i in range(ev_isr.nq)],
+                "antikt_bits": [int((i + (1 if i % 15 == 0 else 0)) % 2) for i in range(ev_isr.nq)],
+                "best_label": "hybrid_loom_bls",
+                "best_t_ratio": 1.0,
+                "antikt_t_ratio": 0.978,
+            },
+        }
+        (out_d / "stage_l5_full_event_summary.json").write_text(json.dumps(synth), encoding="utf-8")
+        fig5 = plt_lhc.plot_fig_l5(out_d)
+        assert fig5 is not None and fig5.exists() and fig5.stat().st_size > 1000
+
+    assert "pyqrack" not in sys.modules
+    print(
+        f"[PASS] 17. Full-event scaling >93Q & >200p "
+        f"(clean={ev_clean.nq}Q, isr={ev_isr.nq}Q, Ising T/T*={ising_rec['thrust_ratio']:.5f}, "
+        f"{loom_note}, Fig L5 ok)"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unit & integration tests for LHC Jet Clustering track.")
     parser.add_argument("--unit-only", action="store_true", help="Skip live PyQrack subprocess check.")
@@ -522,6 +718,8 @@ def main() -> int:
         check_autoscaling_planners_and_persistent_pool()
     else:
         print("[SKIP] 15. Autoscaling planners & persistent pool (--unit-only)")
+    check_vectorized_antikt_kl_and_blas_loom(unit_only=bool(args.unit_only))
+    check_full_event_scaling_beyond_93q_and_200p(unit_only=bool(args.unit_only))
     print("=== ALL TESTS PASSED ===")
     return 0
 

@@ -330,11 +330,18 @@ def generate_sim_dijet_event(
     topology: str = "clean_dijet",
 ) -> LHCEvent:
     """Generate a realistic sqrt(s)=13 TeV dijet (or 3-jet ISR stress) + UE event."""
-    if nq < 6:
-        raise ValueError(f"Need nq >= 6 for dijet event, got {nq}.")
     topo = topology.strip().lower()
     if topo not in {"clean_dijet", "isr_3jet"}:
         raise ValueError(f"Unknown topology '{topology}'. Use 'clean_dijet' or 'isr_3jet'.")
+
+    is_full_natural = int(nq) <= 0
+    if is_full_natural:
+        mult_rng = np.random.default_rng(int(seed) + 7919 * int(event_idx) + (17 if topo == "isr_3jet" else 3))
+        nq = int(mult_rng.integers(210, 361)) if topo == "isr_3jet" else int(mult_rng.integers(160, 301))
+    else:
+        nq = int(nq)
+    if nq < 6:
+        raise ValueError(f"Need nq >= 6 (or nq <= 0 for full natural event), got {nq}.")
 
     ev_seed = int(seed) + 10007 * int(event_idx) + 31 * int(nq)
     rng = np.random.default_rng(ev_seed)
@@ -540,7 +547,7 @@ def _download_file(url: str, dest: Path, timeout_s: float = 180.0) -> Path:
 def _extract_jetnet_jet(
     p_feat: np.ndarray,
     j_feat: np.ndarray,
-    max_take: int,
+    max_take: int | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract active constituents from one JetNet jet row: (pt, eta, phi)."""
     # particle_features columns: [eta_rel, phi_rel, pt_rel, mask]
@@ -554,7 +561,9 @@ def _extract_jetnet_jet(
     jet_pt = float(j_feat[0]) if float(j_feat[0]) > 1.0 else 1000.0
     jet_eta = float(j_feat[1])
     pt = pt_rel * jet_pt
-    order = np.argsort(-pt)[:max_take]
+    order = np.argsort(-pt)
+    if max_take is not None:
+        order = order[: int(max_take)]
     return pt[order], jet_eta + eta_rel[order], phi_rel[order]
 
 
@@ -569,8 +578,9 @@ def load_jetnet_dijet_bank(
 ) -> list[LHCEvent]:
     """Load real JetNet150/JetNet30 HDF5 jets paired into balanced dijet (or isr_3jet) events.
 
-    Caches extracted ``nq``-particle arrays as a compact ``.npz`` under
-    ``data_dir/jetnet/`` for fast repeated runs.
+    Pass ``nq <= 0`` to load **all** valid constituents from JetNet150 jets with
+    zero truncation and zero artificial UE padding (variable-length CSR cache).
+    Caches extracted arrays as a compact ``.npz`` under ``data_dir/jetnet/``.
     """
     flv = flavor.strip().lower()
     if flv not in JETNET150_URLS:
@@ -579,37 +589,65 @@ def load_jetnet_dijet_bank(
     if topo not in {"clean_dijet", "isr_3jet"}:
         raise ValueError(f"Unknown topology '{topology}'. Use 'clean_dijet' or 'isr_3jet'.")
 
+    full_mode = int(nq) <= 0
     root = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
     jn_dir = root / "jetnet"
-    use_150 = nq > 56 or (jn_dir / f"{flv}150.hdf5").exists()
+    use_150 = full_mode or (int(nq) > 56) or (jn_dir / f"{flv}150.hdf5").exists()
     topo_tag = "" if topo == "clean_dijet" else f"_{topo}"
-    cache_path = jn_dir / f"jetnet_{flv}_{'150' if use_150 else '30'}{topo_tag}_{nq}q_{n_events}ev_s{seed}.npz"
+    nq_tag = "full" if full_mode else f"{int(nq)}q"
+    cache_path = jn_dir / f"jetnet_{flv}_{'150' if use_150 else '30'}{topo_tag}_{nq_tag}_{n_events}ev_s{seed}.npz"
     src_name = "jetnet_dijet" if topo == "clean_dijet" else "jetnet_isr3j"
     id_prefix = f"jetnet_{flv}" if topo == "clean_dijet" else f"jetnet_{flv}_isr3j"
 
     if cache_path.exists():
         npz = np.load(cache_path, allow_pickle=False)
         events: list[LHCEvent] = []
-        for i in range(int(npz["n_events"])):
-            events.append(
-                LHCEvent(
-                    event_id=f"{id_prefix}_{nq}q_{i:03d}",
-                    source=src_name,
-                    nq=nq,
-                    pt=npz["pt"][i],
-                    eta=npz["eta"][i],
-                    phi=npz["phi"][i],
-                    mass=npz["mass"][i],
-                    truth_labels=npz["truth_labels"][i],
-                    is_ue=npz["is_ue"][i],
-                    metadata={
-                        "flavor": flv,
-                        "topology": topo,
-                        "dataset": "JetNet150" if bool(npz["is_150"]) else "JetNet30",
-                        "cached": True,
-                    },
+        if "offsets" in npz:
+            offsets = np.asarray(npz["offsets"], dtype=np.int64)
+            for i in range(int(npz["n_events"])):
+                s, e = int(offsets[i]), int(offsets[i + 1])
+                ev_nq = e - s
+                events.append(
+                    LHCEvent(
+                        event_id=f"{id_prefix}_full_{ev_nq}q_{i:03d}",
+                        source=src_name,
+                        nq=ev_nq,
+                        pt=npz["pt"][s:e],
+                        eta=npz["eta"][s:e],
+                        phi=npz["phi"][s:e],
+                        mass=npz["mass"][s:e],
+                        truth_labels=npz["truth_labels"][s:e],
+                        is_ue=npz["is_ue"][s:e],
+                        metadata={
+                            "flavor": flv,
+                            "topology": topo,
+                            "full_event": True,
+                            "dataset": "JetNet150" if bool(npz["is_150"]) else "JetNet30",
+                            "cached": True,
+                        },
+                    )
                 )
-            )
+        else:
+            for i in range(int(npz["n_events"])):
+                events.append(
+                    LHCEvent(
+                        event_id=f"{id_prefix}_{int(nq)}q_{i:03d}",
+                        source=src_name,
+                        nq=int(nq),
+                        pt=npz["pt"][i],
+                        eta=npz["eta"][i],
+                        phi=npz["phi"][i],
+                        mass=npz["mass"][i],
+                        truth_labels=npz["truth_labels"][i],
+                        is_ue=npz["is_ue"][i],
+                        metadata={
+                            "flavor": flv,
+                            "topology": topo,
+                            "dataset": "JetNet150" if bool(npz["is_150"]) else "JetNet30",
+                            "cached": True,
+                        },
+                    )
+                )
         return events
 
     hdf5_name = f"{flv}150.hdf5" if use_150 else f"{flv}.hdf5"
@@ -631,20 +669,21 @@ def load_jetnet_dijet_bank(
         ) from exc
 
     rng = np.random.default_rng(seed)
-    n_target_half = nq // 2
-    n_other_half = nq - n_target_half
+    n_target_half = None if full_mode else (int(nq) // 2)
+    n_other_half = None if full_mode else (int(nq) - int(n_target_half))
 
     with h5py.File(hdf5_path, "r") as hf:
         pf = hf["particle_features"]
         jf = hf["jet_features"]
         n_total = int(jf.shape[0])
-        # Pre-select high-multiplicity jets so real constituents fill nq cleanly.
         counts = np.asarray(jf[:, 3], dtype=np.float64)
-        min_mult = max(4, min(n_target_half, 18 if nq >= 50 else 6))
+        if full_mode:
+            min_mult = 20
+        else:
+            min_mult = max(4, min(int(n_target_half), 120 if use_150 else 24))
         eligible = np.where(counts >= min_mult)[0]
         if eligible.size < 3 * n_events:
             eligible = np.arange(n_total)
-        # Deterministic shuffle of eligible pool.
         perm = rng.permutation(eligible)
         cursor = 0
         events = []
@@ -656,14 +695,18 @@ def load_jetnet_dijet_bank(
                 idx_c = int(perm[(cursor + 2) % perm.size])
                 cursor += 3
 
-                n_ue_tgt = max(1 if nq >= 12 else 0, int(round(nq * 0.08)))
-                n_c_tgt = max(2, int(round(nq * 0.16)))
-                n_a_tgt = int(round(nq * 0.40))
-                n_b_tgt = max(2, nq - n_a_tgt - n_c_tgt - n_ue_tgt)
-
-                pt_a, eta_a_raw, phi_a_rel = _extract_jetnet_jet(pf[idx_a], jf[idx_a], n_a_tgt)
-                pt_b, eta_b_raw, phi_b_rel = _extract_jetnet_jet(pf[idx_b], jf[idx_b], n_b_tgt)
-                pt_c, eta_c_raw, phi_c_rel = _extract_jetnet_jet(pf[idx_c], jf[idx_c], n_c_tgt)
+                if full_mode:
+                    pt_a, eta_a_raw, phi_a_rel = _extract_jetnet_jet(pf[idx_a], jf[idx_a], None)
+                    pt_b, eta_b_raw, phi_b_rel = _extract_jetnet_jet(pf[idx_b], jf[idx_b], None)
+                    pt_c, eta_c_raw, phi_c_rel = _extract_jetnet_jet(pf[idx_c], jf[idx_c], None)
+                else:
+                    n_ue_tgt = max(1 if nq >= 12 else 0, int(round(nq * 0.08)))
+                    n_c_tgt = max(2, int(round(nq * 0.16)))
+                    n_a_tgt = int(round(nq * 0.40))
+                    n_b_tgt = max(2, nq - n_a_tgt - n_c_tgt - n_ue_tgt)
+                    pt_a, eta_a_raw, phi_a_rel = _extract_jetnet_jet(pf[idx_a], jf[idx_a], n_a_tgt)
+                    pt_b, eta_b_raw, phi_b_rel = _extract_jetnet_jet(pf[idx_b], jf[idx_b], n_b_tgt)
+                    pt_c, eta_c_raw, phi_c_rel = _extract_jetnet_jet(pf[idx_c], jf[idx_c], n_c_tgt)
 
                 side = -1.0 if (ev_idx % 2 == 0) else 1.0
                 eta_a0 = float(side * rng.uniform(0.65, 1.25))
@@ -692,28 +735,30 @@ def load_jetnet_dijet_bank(
                     pt_c = pt_c * (0.50 * sa / max(1e-6, float(pt_c.sum())))
 
                 n_have = int(pt_a.size + pt_b.size + pt_c.size)
-                n_ue = max(0, nq - n_have)
+                ev_nq = n_have if full_mode else int(nq)
+                n_ue = 0 if full_mode else max(0, ev_nq - n_have)
                 pt_ue = rng.uniform(0.5, 2.2, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
                 eta_ue = rng.uniform(-2.3, 2.3, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
                 phi_ue = rng.uniform(-math.pi, math.pi, size=n_ue) if n_ue > 0 else np.empty(0, dtype=np.float64)
 
                 pt_a, pt_b, pt_c = _balance_3jet_pt(pt_a, phi_a, pt_b, phi_b, pt_c, phi_c, pt_ue, phi_ue)
 
-                pt = np.concatenate([pt_a, pt_b, pt_c, pt_ue])[:nq]
-                eta = np.concatenate([eta_a, eta_b, eta_c, eta_ue])[:nq]
-                phi = np.concatenate([phi_a, phi_b, phi_c, phi_ue])[:nq]
-                is_ue = np.concatenate([np.zeros(n_have, dtype=bool), np.ones(n_ue, dtype=bool)])[:nq]
+                pt = np.concatenate([pt_a, pt_b, pt_c, pt_ue])[:ev_nq]
+                eta = np.concatenate([eta_a, eta_b, eta_c, eta_ue])[:ev_nq]
+                phi = np.concatenate([phi_a, phi_b, phi_c, phi_ue])[:ev_nq]
+                is_ue = np.concatenate([np.zeros(n_have, dtype=bool), np.ones(n_ue, dtype=bool)])[:ev_nq]
                 labels = _assign_thrust_hemisphere_labels(pt, phi)
                 pt = np.maximum(pt, 0.5)
-                mass = np.full(nq, PION_MASS_GEV, dtype=np.float64)
+                mass = np.full(ev_nq, PION_MASS_GEV, dtype=np.float64)
                 order = np.argsort(-pt, kind="mergesort")
                 pt, eta, phi, labels, is_ue = pt[order], eta[order], phi[order], labels[order], is_ue[order]
                 if labels[0] == 1:
                     labels = 1 - labels
+                ev_id = f"{id_prefix}_full_{ev_nq}q_{ev_idx:03d}" if full_mode else f"{id_prefix}_{ev_nq}q_{ev_idx:03d}"
                 ev = LHCEvent(
-                    event_id=f"{id_prefix}_{nq}q_{ev_idx:03d}",
+                    event_id=ev_id,
                     source=src_name,
-                    nq=nq,
+                    nq=ev_nq,
                     pt=pt,
                     eta=eta,
                     phi=phi,
@@ -723,6 +768,7 @@ def load_jetnet_dijet_bank(
                     metadata={
                         "flavor": flv,
                         "topology": topo,
+                        "full_event": full_mode,
                         "dataset": "JetNet150" if use_150 else "JetNet30",
                         "jet_idx_a": idx_a,
                         "jet_idx_b": idx_b,
@@ -736,28 +782,26 @@ def load_jetnet_dijet_bank(
                 events.append(ev)
                 continue
 
-            # Find two jets with enough active constituents if possible.
             idx_a = int(perm[cursor % perm.size])
             idx_b = int(perm[(cursor + 1) % perm.size])
             cursor += 2
             pt_a, eta_a, phi_a_rel = _extract_jetnet_jet(pf[idx_a], jf[idx_a], n_target_half)
             pt_b, eta_b, phi_b_rel = _extract_jetnet_jet(pf[idx_b], jf[idx_b], n_other_half)
 
-            # Place Jet A and Jet B back-to-back in azimuth with mild ISR recoil.
             phi_a0 = float(rng.uniform(-math.pi, math.pi))
             dphi_isr = float(rng.normal(0.0, 0.14))
             phi_b0 = float(wrap_delta_phi(phi_a0 + math.pi + dphi_isr))
             phi_a = np.asarray(wrap_delta_phi(phi_a0 + phi_a_rel), dtype=np.float64)
             phi_b = np.asarray(wrap_delta_phi(phi_b0 + phi_b_rel), dtype=np.float64)
 
-            # Scale Jet B total pT to balance Jet A while keeping authentic spectrum shape.
             sa = float(pt_a.sum())
             sb = float(pt_b.sum())
             if sa > 0.0 and sb > 0.0:
                 pt_b = pt_b * (sa / sb) * float(rng.uniform(0.95, 1.05))
 
             n_have = int(pt_a.size + pt_b.size)
-            n_ue = max(0, nq - n_have)
+            ev_nq = n_have if full_mode else int(nq)
+            n_ue = 0 if full_mode else max(0, ev_nq - n_have)
             if n_ue > 0:
                 pt_ue = rng.uniform(0.5, 2.2, size=n_ue)
                 eta_ue = rng.uniform(-2.3, 2.3, size=n_ue)
@@ -780,26 +824,26 @@ def load_jetnet_dijet_bank(
                 phi_ue = np.empty(0, dtype=np.float64)
                 lab_ue = np.empty(0, dtype=np.uint8)
 
-            pt = np.concatenate([pt_a, pt_b, pt_ue])[:nq]
-            eta = np.concatenate([eta_a, eta_b, eta_ue])[:nq]
-            phi = np.concatenate([phi_a, phi_b, phi_ue])[:nq]
+            pt = np.concatenate([pt_a, pt_b, pt_ue])[:ev_nq]
+            eta = np.concatenate([eta_a, eta_b, eta_ue])[:ev_nq]
+            phi = np.concatenate([phi_a, phi_b, phi_ue])[:ev_nq]
             labels = np.concatenate(
                 [
                     np.zeros(pt_a.size, dtype=np.uint8),
                     np.ones(pt_b.size, dtype=np.uint8),
                     lab_ue,
                 ]
-            )[:nq]
+            )[:ev_nq]
             is_ue = np.concatenate(
                 [
                     np.zeros(pt_a.size + pt_b.size, dtype=bool),
                     np.ones(n_ue, dtype=bool),
                 ]
-            )[:nq]
+            )[:ev_nq]
 
             pt = np.maximum(pt, 0.5)
             pt = _balance_dijet_pt(pt, phi, labels, max_imbalance=0.08)
-            mass = np.full(nq, PION_MASS_GEV, dtype=np.float64)
+            mass = np.full(ev_nq, PION_MASS_GEV, dtype=np.float64)
             order = np.argsort(-pt, kind="mergesort")
             pt = pt[order]
             eta = eta[order]
@@ -809,10 +853,11 @@ def load_jetnet_dijet_bank(
             if labels[0] == 1:
                 labels = 1 - labels
 
+            ev_id = f"{id_prefix}_full_{ev_nq}q_{ev_idx:03d}" if full_mode else f"{id_prefix}_{ev_nq}q_{ev_idx:03d}"
             ev = LHCEvent(
-                event_id=f"{id_prefix}_{nq}q_{ev_idx:03d}",
+                event_id=ev_id,
                 source=src_name,
-                nq=nq,
+                nq=ev_nq,
                 pt=pt,
                 eta=eta,
                 phi=phi,
@@ -822,6 +867,7 @@ def load_jetnet_dijet_bank(
                 metadata={
                     "flavor": flv,
                     "topology": topo,
+                    "full_event": full_mode,
                     "dataset": "JetNet150" if use_150 else "JetNet30",
                     "jet_idx_a": idx_a,
                     "jet_idx_b": idx_b,
@@ -834,17 +880,34 @@ def load_jetnet_dijet_bank(
             events.append(ev)
 
     jn_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        cache_path,
-        n_events=np.int64(len(events)),
-        is_150=np.bool_(use_150),
-        pt=np.stack([e.pt for e in events], axis=0),
-        eta=np.stack([e.eta for e in events], axis=0),
-        phi=np.stack([e.phi for e in events], axis=0),
-        mass=np.stack([e.mass for e in events], axis=0),
-        truth_labels=np.stack([e.truth_labels for e in events], axis=0),
-        is_ue=np.stack([e.is_ue for e in events], axis=0),
-    )
+    if full_mode:
+        offsets = np.zeros(len(events) + 1, dtype=np.int64)
+        for i, ev in enumerate(events):
+            offsets[i + 1] = offsets[i] + ev.nq
+        np.savez_compressed(
+            cache_path,
+            n_events=np.int64(len(events)),
+            is_150=np.bool_(use_150),
+            offsets=offsets,
+            pt=np.concatenate([e.pt for e in events]),
+            eta=np.concatenate([e.eta for e in events]),
+            phi=np.concatenate([e.phi for e in events]),
+            mass=np.concatenate([e.mass for e in events]),
+            truth_labels=np.concatenate([e.truth_labels for e in events]),
+            is_ue=np.concatenate([e.is_ue for e in events]),
+        )
+    else:
+        np.savez_compressed(
+            cache_path,
+            n_events=np.int64(len(events)),
+            is_150=np.bool_(use_150),
+            pt=np.stack([e.pt for e in events], axis=0),
+            eta=np.stack([e.eta for e in events], axis=0),
+            phi=np.stack([e.phi for e in events], axis=0),
+            mass=np.stack([e.mass for e in events], axis=0),
+            truth_labels=np.stack([e.truth_labels for e in events], axis=0),
+            is_ue=np.stack([e.is_ue for e in events], axis=0),
+        )
     return events
 
 
@@ -854,11 +917,17 @@ def load_cms_opendata_bank(
     n_events: int = 20,
     pt_min_gev: float = 0.5,
 ) -> list[LHCEvent]:
-    """Load CMS Run 2 Open Data per-particle (event_id, pt, eta, phi, mass) tables."""
+    """Load CMS Run 2 Open Data per-particle (event_id, pt, eta, phi, mass) tables.
+
+    Pass ``nq <= 0`` to keep **all** constituents with ``pt >= pt_min_gev``
+    (minimum 6 particles per event) without truncation.
+    """
     path = Path(cms_path)
     if not path.exists():
         raise FileNotFoundError(f"CMS Open Data file not found: {path}")
     suf = path.suffix.lower()
+    full_mode = int(nq) <= 0
+    min_req = 6 if full_mode else int(nq)
 
     grouped: dict[str, list[tuple[float, float, float, float]]] = {}
     if suf == ".json":
@@ -877,10 +946,10 @@ def load_cms_opendata_bank(
         df = pd.read_csv(path) if suf == ".csv" else pd.read_parquet(path)
         for ev_id, sub in df.groupby("event_id"):
             sub = sub[sub["pt"] >= pt_min_gev].sort_values("pt", ascending=False)
-            if len(sub) < nq:
+            if len(sub) < min_req:
                 continue
-            top = sub.iloc[:nq]
-            m_col = top["mass"].to_numpy(dtype=np.float64) if "mass" in top.columns else np.full(nq, PION_MASS_GEV)
+            top = sub if full_mode else sub.iloc[: int(nq)]
+            m_col = top["mass"].to_numpy(dtype=np.float64) if "mass" in top.columns else np.full(len(top), PION_MASS_GEV)
             grouped[str(ev_id)] = [
                 (float(p), float(e), float(ph), float(m))
                 for p, e, ph, m in zip(top["pt"], top["eta"], top["phi"], m_col)
@@ -899,23 +968,27 @@ def load_cms_opendata_bank(
                 else np.full_like(pt, PION_MASS_GEV)
             )
             valid = pt >= pt_min_gev
-            if int(valid.sum()) < nq:
+            if int(valid.sum()) < min_req:
                 continue
-            order = np.argsort(-pt[valid])[:nq]
+            order = np.argsort(-pt[valid])
+            if not full_mode:
+                order = order[: int(nq)]
+            ev_nq = int(order.size)
+            ev_id = f"cms_full_{ev_nq}q_{i:03d}" if full_mode else f"cms_{ev_nq}q_{i:03d}"
             out.append(
                 LHCEvent(
-                    event_id=f"cms_{nq}q_{i:03d}",
+                    event_id=ev_id,
                     source="cms_opendata",
-                    nq=nq,
+                    nq=ev_nq,
                     pt=pt[valid][order],
                     eta=eta[valid][order],
                     phi=phi[valid][order],
                     mass=mass[valid][order],
-                    metadata={"file": path.name},
+                    metadata={"file": path.name, "full_event": full_mode},
                 )
             )
         if not out:
-            raise ValueError(f"No events with >= {nq} particles (pT >= {pt_min_gev} GeV) in {path}.")
+            raise ValueError(f"No events with >= {min_req} particles (pT >= {pt_min_gev} GeV) in {path}.")
         return out
     elif suf == ".root":
         try:
@@ -941,49 +1014,55 @@ def load_cms_opendata_bank(
                 ph = np.asarray(phis[i], dtype=np.float64)
                 m = np.asarray(masses[i], dtype=np.float64) if masses is not None else np.full_like(p, PION_MASS_GEV)
                 valid = p >= pt_min_gev
-                if int(valid.sum()) < nq:
+                if int(valid.sum()) < min_req:
                     continue
-                order = np.argsort(-p[valid])[:nq]
+                order = np.argsort(-p[valid])
+                if not full_mode:
+                    order = order[: int(nq)]
+                ev_nq = int(order.size)
+                ev_id = f"cms_nanoaod_full_{ev_nq}q_{i:03d}" if full_mode else f"cms_nanoaod_{ev_nq}q_{i:03d}"
                 out.append(
                     LHCEvent(
-                        event_id=f"cms_nanoaod_{nq}q_{i:03d}",
+                        event_id=ev_id,
                         source="cms_opendata",
-                        nq=nq,
+                        nq=ev_nq,
                         pt=p[valid][order],
                         eta=e[valid][order],
                         phi=ph[valid][order],
                         mass=m[valid][order],
-                        metadata={"file": path.name, "branch": branch},
+                        metadata={"file": path.name, "branch": branch, "full_event": full_mode},
                     )
                 )
             if not out:
-                raise ValueError(f"No NanoAOD events with >= {nq} constituents found in {path}.")
+                raise ValueError(f"No NanoAOD events with >= {min_req} constituents found in {path}.")
             return out
     else:
         raise ValueError(f"Unsupported CMS Open Data format: {path.suffix}")
 
     events: list[LHCEvent] = []
     for ev_id, rows in grouped.items():
-        if len(rows) < nq:
+        if len(rows) < min_req:
             continue
         rows.sort(key=lambda t: -t[0])
-        top = rows[:nq]
+        top = rows if full_mode else rows[: int(nq)]
+        ev_nq = len(top)
+        eid = f"cms_{ev_id}_full_{ev_nq}q" if full_mode else f"cms_{ev_id}_{ev_nq}q"
         events.append(
             LHCEvent(
-                event_id=f"cms_{ev_id}_{nq}q",
+                event_id=eid,
                 source="cms_opendata",
-                nq=nq,
+                nq=ev_nq,
                 pt=np.array([r[0] for r in top], dtype=np.float64),
                 eta=np.array([r[1] for r in top], dtype=np.float64),
                 phi=np.array([r[2] for r in top], dtype=np.float64),
                 mass=np.array([r[3] for r in top], dtype=np.float64),
-                metadata={"file": path.name},
+                metadata={"file": path.name, "full_event": full_mode},
             )
         )
         if len(events) >= n_events:
             break
     if not events:
-        raise ValueError(f"No events with >= {nq} particles found in {path}.")
+        raise ValueError(f"No events with >= {min_req} particles found in {path}.")
     return events
 
 

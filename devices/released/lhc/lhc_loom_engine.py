@@ -236,21 +236,27 @@ def _allocate_flat_patch_sims(partition: LHCPartition, is_opencl: bool) -> list[
     return sims
 
 
-def _compute_evo_fields(
+def _build_loom_field_matrices(
     partition: LHCPartition,
-    m_vec: np.ndarray,
-    lambda_loom: float,
-) -> np.ndarray:
-    """h_i^evo = W_evo[q0, i] + lambda_loom * sum_{(i,j) in E_loom} W_evo[i,j] * m_j."""
-    h = np.zeros(partition.nq, dtype=np.float64)
-    lam = float(lambda_loom)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build (anchor_evo_vec, W_loom_evo, anchor_eval_vec, W_loom_eval) once per run."""
+    nq = partition.nq
+    anc_evo = np.zeros(nq, dtype=np.float64)
+    anc_eval = np.zeros(nq, dtype=np.float64)
     for u in partition.active_nodes:
-        val = float(partition.anchor_evo_map.get(u, 0.0))
-        if lam != 0.0:
-            for v, w_evo in partition.loom_evo_adj[u]:
-                val += lam * float(w_evo) * float(m_vec[v])
-        h[u] = val
-    return h
+        anc_evo[u] = float(partition.anchor_evo_map.get(u, 0.0))
+        anc_eval[u] = float(partition.anchor_eval_map.get(u, 0.0))
+
+    W_loom_evo = np.zeros((nq, nq), dtype=np.float64)
+    W_loom_eval = np.zeros((nq, nq), dtype=np.float64)
+    for u, v, w_eval, w_evo in partition.loom_edges:
+        we = float(w_eval)
+        wv = float(w_evo)
+        W_loom_eval[u, v] = we
+        W_loom_eval[v, u] = we
+        W_loom_evo[u, v] = wv
+        W_loom_evo[v, u] = wv
+    return anc_evo, W_loom_evo, anc_eval, W_loom_eval
 
 
 def _thrust_ratio_from_cut(
@@ -277,14 +283,15 @@ def _evaluate_factorized_energy_eval(
     m_final: np.ndarray,
     intra_zz_eval_sum: float,
     cut_opt: float,
+    field_mats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[float, float | None]:
-    """Compute <C>_fac using strictly unnormalized exact W_eval."""
-    anchor_term = 0.0
-    for u in partition.active_nodes:
-        anchor_term += float(partition.anchor_eval_map[u]) * float(m_final[u])
-    loom_term = 0.0
-    for u, v, w_eval, _w_evo in partition.loom_edges:
-        loom_term += float(w_eval) * float(m_final[u]) * float(m_final[v])
+    """Compute <C>_fac using strictly unnormalized exact W_eval (BLAS-vectorized)."""
+    if field_mats is None:
+        _ae, _we, anc_eval, W_loom_eval = _build_loom_field_matrices(partition)
+    else:
+        _ae, _we, anc_eval, W_loom_eval = field_mats
+    anchor_term = float(np.dot(anc_eval, m_final))
+    loom_term = 0.5 * float(m_final @ (W_loom_eval @ m_final))
     exp_cut = 0.5 * (
         float(partition.total_eval_weight)
         - anchor_term
@@ -309,6 +316,8 @@ def _execute_lhc_trajectory(
     record_shots: bool,
     sims: list[Any] | None = None,
     need_midpoint: bool = False,
+    gate_prune_tol: float = 0.0,
+    field_mats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Run all K patches in lockstep evolving with W_evo and scoring ZZ with W_eval."""
     pq = _import_pyqrack()
@@ -319,6 +328,13 @@ def _execute_lhc_trajectory(
     nq = partition.nq
     k_patches = partition.n_patches
     sp = float(gamma_sign)
+    lam = float(lambda_loom)
+    prune_tol = max(0.0, float(gate_prune_tol))
+
+    if field_mats is None:
+        anc_evo, W_loom_evo, _anc_eval, _W_loom_eval = _build_loom_field_matrices(partition)
+    else:
+        anc_evo, W_loom_evo, _anc_eval, _W_loom_eval = field_mats
 
     own_sims = sims is None
     if sims is None:
@@ -351,6 +367,7 @@ def _execute_lhc_trajectory(
     layer_theta_seam: list[float] = []
     n_rzz = 0
     n_rz = 0
+    n_pruned = 0
     active_idx = partition.active_nodes
 
     m_live = np.zeros(nq, dtype=np.float64)
@@ -359,7 +376,10 @@ def _execute_lhc_trajectory(
     try:
         for k in range(p):
             m_drive = m_live if preset_m is None else preset_m[k]
-            h_vec = _compute_evo_fields(partition, m_drive, lambda_loom=lambda_loom)
+            if lam != 0.0:
+                h_vec = anc_evo + lam * (W_loom_evo @ m_drive)
+            else:
+                h_vec = anc_evo
 
             mean_m = float(np.mean(np.abs(m_drive[active_idx])))
             max_h = float(np.max(np.abs(h_vec[active_idx])))
@@ -375,20 +395,28 @@ def _execute_lhc_trajectory(
                 members = partition.patches[pid]
                 for loc, global_node in enumerate(members):
                     hi = float(h_vec[global_node])
-                    if abs(hi) > 1e-15:
-                        sim.r(pauli_z, g_scale * hi, loc)
-                        n_rz += 1
+                    ang = g_scale * hi
+                    if abs(ang) > 1e-15:
+                        if prune_tol > 0.0 and abs(ang) < prune_tol:
+                            n_pruned += 1
+                        else:
+                            sim.r(pauli_z, ang, loc)
+                            n_rz += 1
                 for u_loc, v_loc, _we, w_evo in local_intra[pid]:
-                    if abs(w_evo) > 1e-15:
-                        apply_rzz(sim, u_loc, v_loc, g_scale * w_evo, pauli_z)
-                        n_rzz += 1
+                    ang = g_scale * w_evo
+                    if abs(ang) > 1e-15:
+                        if prune_tol > 0.0 and abs(ang) < prune_tol:
+                            n_pruned += 1
+                        else:
+                            apply_rzz(sim, u_loc, v_loc, ang, pauli_z)
+                            n_rzz += 1
                 for loc in range(len(members)):
                     sim.r(pauli_x, b_angle, loc)
 
             read_post = (
                 (k == p - 1)
                 or need_midpoint
-                or (preset_m is None and abs(lambda_loom) > 1e-15)
+                or (preset_m is None and abs(lam) > 1e-15)
             )
             if read_post:
                 m_post = np.zeros(nq, dtype=np.float64)
@@ -433,6 +461,7 @@ def _execute_lhc_trajectory(
         "theta_seam_max": (float(max(layer_theta_seam)) if layer_theta_seam else 0.0),
         "n_rzz_gates": int(n_rzz),
         "n_rz_gates": int(n_rz),
+        "n_gates_pruned": int(n_pruned),
     }
 
 
@@ -448,6 +477,7 @@ def run_lhc_monolithic_exact(
     shots: int = 1000,
     is_opencl: bool | None = None,
     formulation: str = "thrust_2d",
+    gate_prune_tol: float = 0.0,
 ) -> dict[str, Any]:
     """Run exact monolithic N-qubit QrackSimulator LR-QAOA baseline (15Q)."""
     pq = _import_pyqrack()
@@ -462,6 +492,7 @@ def run_lhc_monolithic_exact(
     ]
     betas, gammas = linear_ramp_schedule(int(p), float(delta))
     sp = float(gamma_sign)
+    prune_tol = max(0.0, float(gate_prune_tol))
     use_gpu = _resolve_is_opencl(is_opencl)
     t_mode = formulation_thrust_mode(formulation)
 
@@ -479,13 +510,18 @@ def run_lhc_monolithic_exact(
         sim.h(q)
 
     n_rzz = 0
+    n_pruned = 0
     for k in range(int(p)):
         g_scale = sp * 2.0 * float(gammas[k])
         b_angle = -2.0 * float(betas[k])
         for u, v, _we, w_evo in edges:
-            if abs(w_evo) > 1e-15:
-                apply_rzz(sim, u, v, g_scale * w_evo, pauli_z)
-                n_rzz += 1
+            ang = g_scale * w_evo
+            if abs(ang) > 1e-15:
+                if prune_tol > 0.0 and abs(ang) < prune_tol:
+                    n_pruned += 1
+                else:
+                    apply_rzz(sim, u, v, ang, pauli_z)
+                    n_rzz += 1
         for q in range(nq):
             sim.r(pauli_x, b_angle, q)
 
@@ -518,6 +554,7 @@ def run_lhc_monolithic_exact(
         else obs["thrust_ratio_shots"]
     )
     wall = time.perf_counter() - t0
+    sv_bytes = int((1 << nq) * 8)
 
     return {
         "mode": "exact_monolithic",
@@ -532,6 +569,8 @@ def run_lhc_monolithic_exact(
         "seam_theta_cap": 0.0,
         "seam_degree_max": 0.0,
         "seam_cap_applied": False,
+        "gate_prune_tol": prune_tol,
+        "n_gates_pruned": int(n_pruned),
         "gamma_sign": sp,
         "lambda_loom": 1.0,
         "partition_method": "monolithic",
@@ -539,6 +578,8 @@ def run_lhc_monolithic_exact(
         "patch_sizes": [nq],
         "exact_edge_frac": 1.0,
         "exact_abs_weight_frac": 1.0,
+        "est_patch_sv_bytes": sv_bytes,
+        "total_sv_mib": round(sv_bytes / (1024.0 ** 2), 4),
         "shots": int(shots),
         "n_rzz_gates": int(n_rzz),
         "n_rz_gates": 0,
@@ -575,6 +616,7 @@ def run_lhc_loom_fwd(
     is_opencl: bool | None = None,
     formulation: str = "thrust_2d",
     seam_theta_cap: float = 2.6,
+    gate_prune_tol: float = 0.0,
 ) -> dict[str, Any]:
     """Mode 1: Circuit-faithful forward layer-synchronous Ghost Loom on LHC events."""
     delta_eff, d_seam_max, cap_applied = compute_seam_safe_delta(
@@ -583,6 +625,8 @@ def run_lhc_loom_fwd(
     betas, gammas = linear_ramp_schedule(int(p), delta_eff)
     use_gpu = _resolve_is_opencl(is_opencl)
     t_mode = formulation_thrust_mode(formulation)
+    prune_tol = max(0.0, float(gate_prune_tol))
+    field_mats = _build_loom_field_matrices(partition)
     t0 = time.perf_counter()
 
     traj = _execute_lhc_trajectory(
@@ -597,6 +641,8 @@ def run_lhc_loom_fwd(
         compute_zz=True,
         record_shots=(shots > 0),
         need_midpoint=False,
+        gate_prune_tol=prune_tol,
+        field_mats=field_mats,
     )
 
     exp_cut_fac, r_fac = _evaluate_factorized_energy_eval(
@@ -604,6 +650,7 @@ def run_lhc_loom_fwd(
         m_final=traj["m_final"],
         intra_zz_eval_sum=traj["intra_zz_eval_sum"],
         cut_opt=float(cut_opt),
+        field_mats=field_mats,
     )
     bits = traj["bits"] if traj["bits"] is not None else np.empty((0, partition.nq), dtype=np.uint8)
     rand = analytical_random_stats_matrix(W_eval, float(cut_opt), max(int(shots), 1))
@@ -631,8 +678,9 @@ def run_lhc_loom_fwd(
         or (r_shots is not None and math.isnan(r_shots))
     )
 
-    # Keep trajectory curves compact in JSONL for deep p=200 runs.
+    # Keep trajectory curves compact in JSONL for deep p=200+ runs.
     stride = max(1, len(traj["layer_theta_seam"]) // 25)
+    sv_bytes = int(partition.est_sv_bytes_fp32)
     return {
         "mode": "lhc_loom_fwd",
         "solver_classification": "circuit_faithful",
@@ -647,6 +695,8 @@ def run_lhc_loom_fwd(
         "seam_theta_cap": float(seam_theta_cap),
         "seam_degree_max": round(float(d_seam_max), 6),
         "seam_cap_applied": bool(cap_applied),
+        "gate_prune_tol": prune_tol,
+        "n_gates_pruned": int(traj["n_gates_pruned"]),
         "gamma_sign": float(gamma_sign),
         "lambda_loom": float(lambda_loom),
         "partition_method": partition.partition_method,
@@ -654,7 +704,8 @@ def run_lhc_loom_fwd(
         "patch_sizes": partition.patch_sizes,
         "exact_edge_frac": round(partition.exact_edge_fraction, 6),
         "exact_abs_weight_frac": round(partition.exact_abs_weight_fraction, 6),
-        "est_patch_sv_bytes": partition.est_sv_bytes_fp32,
+        "est_patch_sv_bytes": sv_bytes,
+        "total_sv_mib": round(sv_bytes / (1024.0 ** 2), 4),
         "shots": int(shots),
         "n_rzz_gates": int(traj["n_rzz_gates"]),
         "n_rz_gates": int(traj["n_rz_gates"]),
@@ -698,6 +749,7 @@ def run_lhc_loom_sc(
     t_max: int = 8,
     tol: float = 1e-4,
     seam_theta_cap: float = 2.6,
+    gate_prune_tol: float = 0.0,
 ) -> dict[str, Any]:
     """Mode 2: Self-consistent iterative Ghost Loom with adaptive under-relaxation."""
     delta_eff, d_seam_max, cap_applied = compute_seam_safe_delta(
@@ -706,6 +758,8 @@ def run_lhc_loom_sc(
     betas, gammas = linear_ramp_schedule(int(p), delta_eff)
     use_gpu = _resolve_is_opencl(is_opencl)
     t_mode = formulation_thrust_mode(formulation)
+    prune_tol = max(0.0, float(gate_prune_tol))
+    field_mats = _build_loom_field_matrices(partition)
     t0 = time.perf_counter()
 
     sims = _allocate_flat_patch_sims(partition, is_opencl=use_gpu)
@@ -723,6 +777,8 @@ def run_lhc_loom_sc(
             record_shots=False,
             sims=sims,
             need_midpoint=True,
+            gate_prune_tol=prune_tol,
+            field_mats=field_mats,
         )
         m_curr = init_traj["m_midpoint"].copy()
         cur_alpha = float(alpha)
@@ -746,6 +802,8 @@ def run_lhc_loom_sc(
                 record_shots=False,
                 sims=sims,
                 need_midpoint=True,
+                gate_prune_tol=prune_tol,
+                field_mats=field_mats,
             )
             m_tilde = step_traj["m_midpoint"]
             raw_res = float(np.max(np.abs(m_tilde[:, partition.active_nodes] - m_curr[:, partition.active_nodes])))
@@ -774,6 +832,8 @@ def run_lhc_loom_sc(
             record_shots=(shots > 0),
             sims=sims,
             need_midpoint=False,
+            gate_prune_tol=prune_tol,
+            field_mats=field_mats,
         )
     finally:
         sims.clear()
@@ -783,6 +843,7 @@ def run_lhc_loom_sc(
         m_final=final_traj["m_final"],
         intra_zz_eval_sum=final_traj["intra_zz_eval_sum"],
         cut_opt=float(cut_opt),
+        field_mats=field_mats,
     )
     bits = final_traj["bits"] if final_traj["bits"] is not None else np.empty((0, partition.nq), dtype=np.uint8)
     rand = analytical_random_stats_matrix(W_eval, float(cut_opt), max(int(shots), 1))
@@ -805,6 +866,7 @@ def run_lhc_loom_sc(
         else obs["thrust_ratio_shots"]
     )
     wall = time.perf_counter() - t0
+    sv_bytes = int(partition.est_sv_bytes_fp32)
     return {
         "mode": "lhc_loom_sc",
         "solver_classification": "mean_field_trajectory",
@@ -819,6 +881,8 @@ def run_lhc_loom_sc(
         "seam_theta_cap": float(seam_theta_cap),
         "seam_degree_max": round(float(d_seam_max), 6),
         "seam_cap_applied": bool(cap_applied),
+        "gate_prune_tol": prune_tol,
+        "n_gates_pruned": int(final_traj["n_gates_pruned"]),
         "gamma_sign": float(gamma_sign),
         "lambda_loom": float(lambda_loom),
         "partition_method": partition.partition_method,
@@ -826,7 +890,8 @@ def run_lhc_loom_sc(
         "patch_sizes": partition.patch_sizes,
         "exact_edge_frac": round(partition.exact_edge_fraction, 6),
         "exact_abs_weight_frac": round(partition.exact_abs_weight_fraction, 6),
-        "est_patch_sv_bytes": partition.est_sv_bytes_fp32,
+        "est_patch_sv_bytes": sv_bytes,
+        "total_sv_mib": round(sv_bytes / (1024.0 ** 2), 4),
         "shots": int(shots),
         "n_rzz_gates": int(final_traj["n_rzz_gates"]),
         "n_rz_gates": int(final_traj["n_rz_gates"]),

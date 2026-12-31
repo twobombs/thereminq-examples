@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Stages L0-L3 coordinator for Deep-Circuit Partitioned LR-QAOA LHC Jet Clustering.
+"""Stages L0-L5 coordinator for Deep-Circuit Partitioned LR-QAOA LHC Jet Clustering.
 
 Strictly ASCII-only module. NEVER imports ``pyqrack``: every quantum circuit
 executes inside an isolated OS subprocess via ``worker_lhc_loom.py``.
 
-Stages (Proposal Table 2):
+Stages (Proposal Table 2 + Full-Event Stage L5):
   - L0: 15Q Exact Calibration (Track A & Track B vs. 2^14 brute force,
         Gate A anchor-shift decay <= 1/15, Gate B -gamma control r_eff <= 0,
         exact 3D Thrust & kT IR-safe solver checks).
@@ -15,6 +15,10 @@ Stages (Proposal Table 2):
   - L3: Collider Head-to-Head (56Q & 93Q at p=200 Ghost Loom vs. greedy
         anti-kT R=0.4 exclusive 2-jet baseline on T/T*, heavy-jet mass rho,
         dphi_jj, and truth hemisphere purity; Parquet + Figures L0-L3).
+  - L4: Optional PyQrackIsing benchmark, diversification, and hybrid BLS refinement.
+  - L5: Full-Event Single-Circuit Frontier (un-truncated variable-multiplicity
+        events auto-tiled beyond 93Q and p > 200, optional gate pruning,
+        Ghost Loom + PyQrackIsing + hybrid BLS vs. anti-kT).
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ if str(MODULE_DIR) not in sys.path:
 
 from lhc_events import LHCEvent, load_lhc_event_bank  # noqa: E402
 from lhc_partition import (  # noqa: E402
+    auto_plan_n_patches,
     partition_lhc_graph,
     select_five_lhc_anchors,
     select_lhc_anchor,
@@ -100,8 +105,10 @@ def _make_task(
     anchor: int | None = None,
     anchor_label: str = "leading_pt",
     keep_best_bits: bool = False,
+    gate_prune_tol: float = 0.0,
+    max_patch_qb: int = 0,
 ) -> dict[str, Any]:
-    return {
+    task = {
         "stage": stage,
         "event": event.to_dict(),
         "formulation": formulation,
@@ -115,6 +122,7 @@ def _make_task(
         "gamma_sign": float(gamma_sign),
         "weight_compression": weight_compression,
         "seam_theta_cap": float(seam_theta_cap),
+        "gate_prune_tol": max(0.0, float(gate_prune_tol)),
         "cap_sigma": 3.5,
         "anchor": (int(anchor) if anchor is not None else None),
         "anchor_label": anchor_label,
@@ -125,6 +133,9 @@ def _make_task(
         "ref_is_exact": bool(ref_info["ref_is_exact"]),
         "keep_best_bits": bool(keep_best_bits),
     }
+    if int(max_patch_qb) > 0:
+        task["max_patch_qb"] = int(max_patch_qb)
+    return task
 
 
 def _track_config(track: str, gpu_mode: str) -> dict[str, Any]:
@@ -1195,7 +1206,8 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
 
     # Aggregates by width and formulation
     agg_by_nq: dict[str, Any] = {}
-    for nq in (15, 56, 93):
+    comp_nqs = sorted({int(r["nq"]) for r in comparison_rows})
+    for nq in comp_nqs:
         sub = [r for r in comparison_rows if int(r["nq"]) == nq]
         if not sub:
             continue
@@ -1216,8 +1228,9 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         }
 
     solver_agg: list[dict[str, Any]] = []
+    ok_nqs = sorted({int(r["nq"]) for r in ok_rows})
     for form in ("thrust_2d", "kinematic_maxcut"):
-        for nq in (15, 56, 93):
+        for nq in ok_nqs:
             labels = sorted({str(r["solver_label"]) for r in ok_rows if r["formulation"] == form and int(r["nq"]) == nq})
             for lbl in labels:
                 sub = [r for r in ok_rows if r["formulation"] == form and int(r["nq"]) == nq and r["solver_label"] == lbl]
@@ -1283,9 +1296,457 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     return summary
 
 
+def _resolve_event_widths(raw: str) -> list[int]:
+    txt = str(raw or "").strip()
+    if not txt:
+        return [0]
+    vals: list[int] = []
+    for part in txt.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        vals.append(int(s))
+    return vals if vals else [0]
+
+
+def _resolve_full_depth_schedule(
+    track: str,
+    gpu_mode: str,
+    raw_schedule: str = "",
+    max_depth: int = 0,
+) -> list[int]:
+    txt = str(raw_schedule or "").strip()
+    if txt:
+        sched = sorted({int(x.strip()) for x in txt.split(",") if x.strip() and int(x.strip()) >= 1})
+        if sched:
+            if int(max_depth) > 0:
+                sched = sorted({p for p in sched if p <= int(max_depth)} | {int(max_depth)})
+            return sched
+
+    t = str(track).strip().lower()
+    if t == "quick":
+        base = [50, 200, 250] if str(gpu_mode).strip().lower() == "cpu" else [50, 200, 300]
+    elif t == "fast":
+        base = [20, 100, 200, 350, 500]
+    else:
+        base = [20, 100, 200, 350, 500, 750, 1000]
+
+    md = int(max_depth)
+    if md > 0:
+        clipped = [p for p in base if p < md]
+        if not clipped:
+            return [md]
+        return sorted(set(clipped + [md]))
+    return base
+
+
+def run_stage_l5(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path) -> dict[str, Any]:
+    """Stage L5: Full-event single-circuit frontier beyond 93Q and p=200."""
+    del cfg
+    print("\n=== Stage L5: Full-Event Single-Circuit Frontier ===", flush=True)
+    out_dir = Path(args.out_dir)
+    n_gpus, vram_gib = wk.probe_gpu_vram_gib()
+    widths = _resolve_event_widths(args.event_widths)
+    depth_sched = _resolve_full_depth_schedule(
+        track=args.track,
+        gpu_mode=args.gpu_mode,
+        raw_schedule=args.depth_schedule,
+        max_depth=int(args.max_depth),
+    )
+    p_max = int(depth_sched[-1])
+    if int(args.full_event_count) > 0:
+        n_ev_per_width = int(args.full_event_count)
+    else:
+        n_ev_per_width = 2 if args.track == "quick" else (5 if args.track == "fast" else 10)
+
+    print(
+        f"[L5] widths={widths} events/width={n_ev_per_width} depths={depth_sched} "
+        f"max_patch_qb={args.max_patch_qb} gate_prune_tol={args.gate_prune_tol} "
+        f"delta_full={args.delta_full} ising_mode={args.ising_mode}",
+        flush=True,
+    )
+
+    events: list[LHCEvent] = []
+    seen_ids: set[str] = set()
+    for w in widths:
+        loaded = _load_events_cached(int(w), n_ev_per_width, args)
+        for ev in loaded:
+            if ev.event_id not in seen_ids:
+                seen_ids.add(ev.event_id)
+                events.append(ev)
+
+    if not events:
+        raise RuntimeError("Stage L5 loaded zero events.")
+
+    refs_t2: dict[str, dict[str, Any]] = {}
+    akt_by_id: dict[str, dict[str, Any]] = {}
+    plan_by_id: dict[str, tuple[int, int]] = {}
+    weights_by_id: dict[str, np.ndarray] = {}
+    loom_tasks: list[dict[str, Any]] = []
+    ising_mode = str(args.ising_mode).strip().lower()
+    run_loom = ising_mode != "fast_only"
+
+    for ev in events:
+        n_pat, patch_qb = auto_plan_n_patches(
+            nq=ev.nq,
+            gpu_mode=str(args.gpu_mode),
+            vram_gib=vram_gib,
+            max_patch_qb=int(args.max_patch_qb),
+        )
+        plan_by_id[ev.event_id] = (int(n_pat), int(patch_qb))
+        W_eval = build_event_weights(ev, "thrust_2d")
+        weights_by_id[ev.event_id] = W_eval
+        ref = solve_exact_transverse_thrust(ev)
+        ref_info = {
+            "cut_opt": float(ref["cut_opt"]),
+            "thrust_opt": float(ref["thrust_opt"]),
+            "ref_solver": str(ref["solver"]),
+            "ref_is_exact": bool(ref["is_exact"]),
+            "opt_bits": np.asarray(ref["opt_bits"], dtype=np.uint8),
+            "solver_wall_ms": float(ref.get("wall_time_ms", 0.0)),
+        }
+        refs_t2[ev.event_id] = ref_info
+        akt_by_id[ev.event_id] = cluster_antikt_exclusive_2jet(
+            ev,
+            R=0.4,
+            thrust_opt=float(ref_info["thrust_opt"]),
+            mode="transverse",
+            W_eval=W_eval,
+            cut_opt=float(ref_info["cut_opt"]),
+        )
+        if run_loom:
+            for p in depth_sched:
+                loom_tasks.append(
+                    _make_task(
+                        "L5", ev, "thrust_2d", "lhc_loom_fwd", int(p), float(args.delta_full),
+                        args.gpu_mode, args.shots, ref_info, n_patches=int(n_pat),
+                        lambda_loom=1.0, weight_compression=args.weight_compression,
+                        seam_theta_cap=args.seam_theta_cap,
+                        keep_best_bits=(int(p) == p_max),
+                        gate_prune_tol=float(args.gate_prune_tol),
+                        max_patch_qb=int(args.max_patch_qb),
+                    )
+                )
+            loom_tasks.append(
+                _make_task(
+                    "L5", ev, "thrust_2d", "lhc_loom_fwd", p_max, float(args.delta_full),
+                    args.gpu_mode, args.shots, ref_info, n_patches=int(n_pat),
+                    lambda_loom=0.0, weight_compression=args.weight_compression,
+                    seam_theta_cap=args.seam_theta_cap,
+                    keep_best_bits=False,
+                    gate_prune_tol=float(args.gate_prune_tol),
+                    max_patch_qb=int(args.max_patch_qb),
+                )
+            )
+
+    loom_recs: list[dict[str, Any]] = []
+    if run_loom and loom_tasks:
+        loom_recs = wk.run_lhc_sweep(
+            loom_tasks,
+            jsonl_path=jsonl_path,
+            workers=args.workers,
+            resume=args.resume,
+            timeout_s=args.timeout_s,
+            label="L5",
+        )
+
+    ok_loom = [r for r in loom_recs if r.get("status") == "ok"]
+    loom_pmax_l1: dict[str, dict[str, Any]] = {}
+    loom_pmax_l0: dict[str, dict[str, Any]] = {}
+    for r in ok_loom:
+        if int(r.get("p", 0)) == p_max:
+            eid = str(r["event_id"])
+            if float(r.get("lambda_loom", 1.0)) == 1.0:
+                loom_pmax_l1[eid] = r
+            elif float(r.get("lambda_loom", 1.0)) == 0.0:
+                loom_pmax_l0[eid] = r
+
+    # Optional PyQrackIsing & hybrid BLS refinement on full events.
+    ising_ok_by_ev: dict[str, list[dict[str, Any]]] = {}
+    ising_parquet_path: Path | None = None
+    if ising_mode != "off":
+        import lhc_ising as qi  # noqa: PLC0415
+
+        if not qi.is_pyqrackising_available():
+            print("[L5] WARNING: pyqrackising unavailable; skipping Ising full-event pass.", flush=True)
+        else:
+            ising_jsonl = out_dir / "telemetry_lhc_ising.jsonl"
+            ising_parquet = out_dir / "telemetry_lhc_ising.parquet"
+            solvers = _resolve_ising_solvers(args.ising_solvers)
+            qualities = _resolve_ising_qualities(args.ising_qualities, args.track)
+            is_gpu = str(args.gpu_mode) != "cpu"
+            seed_bits_map: dict[tuple[str, str], list[int]] = {}
+            if ising_mode == "hybrid":
+                for ev in events:
+                    lr = loom_pmax_l1.get(ev.event_id)
+                    if lr and lr.get("best_bits") is not None:
+                        seed_bits_map[(ev.event_id, "thrust_2d")] = [int(x) for x in lr["best_bits"]]
+
+            ising_workers = int(args.ising_workers) if int(args.ising_workers) > 0 else int(args.workers)
+            l5_ising = qi.run_lhc_ising_suite_with_stats(
+                events_by_formulation={"thrust_2d": [(ev, refs_t2[ev.event_id]) for ev in events]},
+                solvers=solvers,
+                qualities=qualities,
+                is_maxcut_gpu=is_gpu,
+                out_jsonl=ising_jsonl,
+                seed=int(args.seed),
+                warmup=True,
+                workers=ising_workers,
+                bls_time_limit=float(args.ising_bls_time_s),
+                time_limit_s=min(60.0, float(args.timeout_s)),
+                seed_bits_map=seed_bits_map if seed_bits_map else None,
+                progress=True,
+                progress_label="L5-Ising",
+                stage="L5",
+            )
+            for row in qi.deduplicate_ising_rows(l5_ising["rows"]):
+                if row.get("status") == "ok":
+                    ising_ok_by_ev.setdefault(str(row["event_id"]), []).append(row)
+            ising_parquet_path = qi.consolidate_ising_parquet(ising_jsonl, ising_parquet, deduplicate=True)
+
+    # Curves aggregated by (nq, n_patches, lambda_loom, p)
+    curves: list[dict[str, Any]] = []
+    curve_keys = sorted({
+        (int(r["nq"]), int(r["n_patches"]), float(r["lambda_loom"]), int(r["p"]))
+        for r in ok_loom
+    })
+    for nq_k, n_pat_k, lam_k, p_k in curve_keys:
+        pts = [
+            r for r in ok_loom
+            if int(r["nq"]) == nq_k
+            and int(r["n_patches"]) == n_pat_k
+            and float(r["lambda_loom"]) == lam_k
+            and int(r["p"]) == p_k
+        ]
+        if not pts:
+            continue
+        curves.append(
+            {
+                "nq": nq_k,
+                "n_patches": n_pat_k,
+                "lambda_loom": lam_k,
+                "p": p_k,
+                "n_events": len(pts),
+                "mean_r_fac": round(float(np.mean([float(x["r_factorized"]) for x in pts])), 6),
+                "mean_r_shots": round(float(np.mean([float(x["r_shots"]) for x in pts])), 6),
+                "mean_thrust_ratio": round(float(np.mean([float(x["thrust_ratio_shots"]) for x in pts])), 6),
+                "mean_thrust_ratio_best": round(float(np.mean([float(x.get("thrust_ratio_best") or 0.0) for x in pts])), 6),
+                "max_theta_seam": round(float(max(float(x.get("theta_seam_max") or 0.0) for x in pts)), 6),
+                "mean_total_sv_mib": round(float(np.mean([float(x.get("total_sv_mib") or 0.0) for x in pts])), 4),
+                "mean_wall_s": round(float(np.mean([float(x["wall_time_s"]) for x in pts])), 3),
+                "mean_n_gates_pruned": round(float(np.mean([float(x.get("n_gates_pruned") or 0.0) for x in pts])), 1),
+            }
+        )
+
+    comparison_rows: list[dict[str, Any]] = []
+    memory_scaling: list[dict[str, Any]] = []
+    flagship_ev: LHCEvent | None = None
+    flagship_display: dict[str, Any] | None = None
+
+    for ev in events:
+        eid = ev.event_id
+        n_pat, patch_qb = plan_by_id[eid]
+        ref = refs_t2[eid]
+        akt = akt_by_id[eid]
+        lr = loom_pmax_l1.get(eid)
+        lr0 = loom_pmax_l0.get(eid)
+        i_rows = ising_ok_by_ev.get(eid, [])
+        pure_i = [x for x in i_rows if not x.get("is_hybrid_refined")]
+        best_i = max(pure_i, key=lambda x: float(x["best_cut"])) if pure_i else None
+        hbls_rows = [x for x in i_rows if x.get("solver_label") == "hybrid_loom_bls"]
+        r_hbls = hbls_rows[-1] if hbls_rows else None
+
+        loom_sv_mib = (
+            float(lr["total_sv_mib"])
+            if (lr is not None and lr.get("total_sv_mib") is not None)
+            else float(n_pat * (1 << patch_qb) * 16) / (1024.0 ** 2)
+        )
+        # Monolithic FP32/complex128 statevector log10(bytes) = log10(16) + N * log10(2)
+        mono_log10_bytes = math.log10(16.0) + float(ev.nq) * math.log10(2.0)
+        memory_scaling.append(
+            {
+                "event_id": eid,
+                "nq": int(ev.nq),
+                "n_patches": int(n_pat),
+                "patch_qb": int(patch_qb),
+                "total_sv_mib": round(loom_sv_mib, 4),
+                "monolithic_log10_bytes": round(mono_log10_bytes, 3),
+            }
+        )
+
+        # Pick best overall partition among anti-kT, Ghost Loom, Ising, Hybrid BLS
+        best_overall_solver = "antikt_r04"
+        best_overall_t = float(akt["thrust_ratio"])
+        best_overall_bits = [int(x) for x in akt["bits"]]
+        best_overall_pur = akt.get("truth_purity")
+        best_overall_pt_pur = akt.get("truth_pt_purity")
+
+        if lr is not None and lr.get("thrust_ratio_best") is not None:
+            lt = float(lr["thrust_ratio_best"])
+            if lt > best_overall_t:
+                best_overall_solver = f"ghost_loom_p{p_max}"
+                best_overall_t = lt
+                if lr.get("best_bits") is not None:
+                    best_overall_bits = [int(x) for x in lr["best_bits"]]
+                best_overall_pur = lr.get("truth_purity_best")
+                best_overall_pt_pur = lr.get("truth_pt_purity_best")
+
+        if best_i is not None and float(best_i["thrust_ratio"]) > best_overall_t:
+            best_overall_solver = str(best_i["solver_label"])
+            best_overall_t = float(best_i["thrust_ratio"])
+            if best_i.get("best_bits") is not None:
+                best_overall_bits = [int(x) for x in best_i["best_bits"]]
+            best_overall_pur = best_i.get("truth_purity")
+            best_overall_pt_pur = best_i.get("truth_pt_purity")
+
+        if r_hbls is not None and float(r_hbls["thrust_ratio"]) >= best_overall_t:
+            best_overall_solver = "hybrid_loom_bls"
+            best_overall_t = float(r_hbls["thrust_ratio"])
+            if r_hbls.get("best_bits") is not None:
+                best_overall_bits = [int(x) for x in r_hbls["best_bits"]]
+            best_overall_pur = r_hbls.get("truth_purity")
+            best_overall_pt_pur = r_hbls.get("truth_pt_purity")
+
+        loom_rfac = float(lr["r_factorized"]) if (lr and lr.get("r_factorized") is not None) else None
+        l0_rfac = float(lr0["r_factorized"]) if (lr0 and lr0.get("r_factorized") is not None) else None
+        loom_lift = (loom_rfac - l0_rfac) if (loom_rfac is not None and l0_rfac is not None) else None
+
+        comparison_rows.append(
+            {
+                "event_id": eid,
+                "data_source": ev.source,
+                "nq": int(ev.nq),
+                "n_patches": int(n_pat),
+                "patch_qb": int(patch_qb),
+                "p_max": p_max,
+                "thrust_opt": round(float(ref["thrust_opt"]), 6),
+                "antikt_t_ratio": round(float(akt["thrust_ratio"]), 6),
+                "antikt_wall_ms": round(float(akt["wall_time_ms"]), 3),
+                "loom_r_fac": (round(loom_rfac, 6) if loom_rfac is not None else None),
+                "loom_t_ratio_fac": (round(float(lr["thrust_ratio_fac"]), 6) if (lr and lr.get("thrust_ratio_fac") is not None) else None),
+                "loom_t_ratio_shots": (round(float(lr["thrust_ratio_shots"]), 6) if (lr and lr.get("thrust_ratio_shots") is not None) else None),
+                "loom_t_ratio_best": (round(float(lr["thrust_ratio_best"]), 6) if (lr and lr.get("thrust_ratio_best") is not None) else None),
+                "loom_decoupled_r_fac": (round(l0_rfac, 6) if l0_rfac is not None else None),
+                "loom_lift": (round(loom_lift, 6) if loom_lift is not None else None),
+                "loom_theta_seam_max": (round(float(lr["theta_seam_max"]), 4) if (lr and lr.get("theta_seam_max") is not None) else None),
+                "loom_total_sv_mib": round(loom_sv_mib, 4),
+                "loom_wall_s": (round(float(lr["wall_time_s"]), 3) if lr else None),
+                "loom_n_gates_pruned": (int(lr.get("n_gates_pruned") or 0) if lr else None),
+                "best_ising_solver": (str(best_i["solver_label"]) if best_i else None),
+                "best_ising_t_ratio": (round(float(best_i["thrust_ratio"]), 6) if best_i else None),
+                "best_ising_wall_ms": (round(float(best_i["wall_time_ms"]), 3) if best_i else None),
+                "hybrid_loom_bls_t_ratio": (round(float(r_hbls["thrust_ratio"]), 6) if r_hbls else None),
+                "hybrid_loom_bls_wall_ms": (round(float(r_hbls["wall_time_ms"]), 3) if r_hbls else None),
+                "best_overall_solver": best_overall_solver,
+                "best_overall_t_ratio": round(best_overall_t, 6),
+                "purity_loom_best": (round(float(lr["truth_purity_best"]), 6) if (lr and lr.get("truth_purity_best") is not None) else None),
+                "purity_antikt": (round(float(akt["truth_purity"]), 6) if akt.get("truth_purity") is not None else None),
+                "purity_best_overall": (round(float(best_overall_pur), 6) if best_overall_pur is not None else None),
+                "pt_purity_best_overall": (round(float(best_overall_pt_pur), 6) if best_overall_pt_pur is not None else None),
+            }
+        )
+
+        if flagship_ev is None or int(ev.nq) > int(flagship_ev.nq):
+            flagship_ev = ev
+            loom_bits_disp = (
+                [int(x) for x in lr["best_bits"]]
+                if (lr is not None and lr.get("best_bits") is not None)
+                else best_overall_bits
+            )
+            flagship_display = {
+                "event_id": eid,
+                "data_source": ev.source,
+                "nq": int(ev.nq),
+                "n_patches": int(n_pat),
+                "patch_qb": int(patch_qb),
+                "p_max": p_max,
+                "eta": [round(float(x), 4) for x in ev.eta],
+                "phi": [round(float(x), 4) for x in ev.phi],
+                "pt": [round(float(x), 3) for x in ev.pt],
+                "antikt_bits": [int(x) for x in akt["bits"]],
+                "loom_bits": loom_bits_disp,
+                "best_bits": best_overall_bits,
+                "exact_bits": [int(x) for x in ref["opt_bits"]],
+                "antikt_t_ratio": round(float(akt["thrust_ratio"]), 4),
+                "loom_t_ratio": (round(float(lr["thrust_ratio_best"]), 4) if (lr and lr.get("thrust_ratio_best") is not None) else None),
+                "best_t_ratio": round(best_overall_t, 4),
+                "best_label": best_overall_solver,
+            }
+
+    csv_path = out_dir / "stage_l5_full_event_comparison.csv"
+    if comparison_rows:
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(comparison_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(comparison_rows)
+
+    parquet_path = wk.consolidate_lhc_parquet(
+        jsonl_path=jsonl_path,
+        parquet_path=out_dir / "telemetry_lhc_jet.parquet",
+        deduplicate=True,
+    )
+
+    loom_t_vals = [float(r["loom_t_ratio_best"]) for r in comparison_rows if r["loom_t_ratio_best"] is not None]
+    loom_lift_vals = [float(r["loom_lift"]) for r in comparison_rows if r["loom_lift"] is not None]
+    ising_t_vals = [float(r["best_ising_t_ratio"]) for r in comparison_rows if r["best_ising_t_ratio"] is not None]
+    agg = {
+        "n_events": len(comparison_rows),
+        "min_nq": min((int(r["nq"]) for r in comparison_rows), default=0),
+        "max_nq": max((int(r["nq"]) for r in comparison_rows), default=0),
+        "mean_nq": round(float(np.mean([int(r["nq"]) for r in comparison_rows])), 2),
+        "p_max": p_max,
+        "mean_antikt_t_ratio": round(float(np.mean([float(r["antikt_t_ratio"]) for r in comparison_rows])), 6),
+        "mean_loom_t_ratio_best": round(float(np.mean(loom_t_vals)), 6) if loom_t_vals else None,
+        "mean_loom_lift": round(float(np.mean(loom_lift_vals)), 6) if loom_lift_vals else None,
+        "mean_best_ising_t_ratio": round(float(np.mean(ising_t_vals)), 6) if ising_t_vals else None,
+        "mean_best_overall_t_ratio": round(float(np.mean([float(r["best_overall_t_ratio"]) for r in comparison_rows])), 6),
+        "mean_total_sv_mib": round(float(np.mean([float(r["loom_total_sv_mib"]) for r in comparison_rows])), 4),
+    }
+
+    summary = {
+        "stage": "L5",
+        "data_source": events[0].source,
+        "event_topology": args.event_topology,
+        "widths_requested": widths,
+        "depth_schedule": depth_sched,
+        "p_max": p_max,
+        "max_patch_qb": int(args.max_patch_qb),
+        "gate_prune_tol": float(args.gate_prune_tol),
+        "seam_theta_cap": float(args.seam_theta_cap),
+        "delta_full": float(args.delta_full),
+        "ising_mode": ising_mode,
+        "n_gpus": int(n_gpus),
+        "vram_gib": vram_gib,
+        "parquet_path": str(parquet_path),
+        "ising_parquet_path": (str(ising_parquet_path) if ising_parquet_path else None),
+        "aggregates": agg,
+        "curves": curves,
+        "memory_scaling": memory_scaling,
+        "comparison_rows": comparison_rows,
+        "flagship_full_event_display": flagship_display,
+    }
+    _write_json(out_dir / "stage_l5_full_event_summary.json", summary)
+    print(
+        f"[L5 summary] events={agg['n_events']} nq={agg['min_nq']}..{agg['max_nq']}Q "
+        f"p_max={p_max} mean_sv={agg['mean_total_sv_mib']:.2f} MiB | "
+        f"anti-kT={agg['mean_antikt_t_ratio']:.4f} "
+        f"Loom={agg['mean_loom_t_ratio_best']} "
+        f"Ising={agg['mean_best_ising_t_ratio']} "
+        f"Best={agg['mean_best_overall_t_ratio']:.4f}",
+        flush=True,
+    )
+
+    if not args.no_plots:
+        import plot_lhc_jet_frontier as plt_lhc  # noqa: PLC0415
+
+        figs = plt_lhc.generate_all_figures(out_dir)
+        print(f"[L5] Generated {len(figs)} figure(s): {[Path(f).name for f in figs]}", flush=True)
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Deep-Circuit Partitioned LR-QAOA LHC Jet Clustering Coordinator.")
-    p.add_argument("--stage", choices=("L0", "L1", "L2", "L3", "L4", "all"), default="all")
+    p.add_argument("--stage", choices=("L0", "L1", "L2", "L3", "L4", "L5", "all"), default="all")
     p.add_argument("--track", choices=("quick", "fast", "full"), default="fast")
     p.add_argument("--data-source", choices=("auto", "jetnet", "sim_dijet", "cms"), default="auto")
     p.add_argument("--event-topology", choices=("clean_dijet", "isr_3jet"), default="clean_dijet")
@@ -1303,6 +1764,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--delta-15q", type=float, default=0.50)
     p.add_argument("--delta-56q", type=float, default=0.50)
     p.add_argument("--delta-93q", type=float, default=0.45)
+    p.add_argument("--delta-full", type=float, default=0.45)
+    p.add_argument("--full-event", action="store_true")
+    p.add_argument("--event-widths", type=str, default="")
+    p.add_argument("--max-depth", type=int, default=0)
+    p.add_argument("--depth-schedule", type=str, default="")
+    p.add_argument("--max-patch-qb", type=int, default=0)
+    p.add_argument("--gate-prune-tol", type=float, default=0.0)
+    p.add_argument("--full-event-count", type=int, default=0)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--no-plots", action="store_true")
@@ -1341,6 +1810,7 @@ def main() -> int:
         f"LHC Frontier Coordinator | stage={args.stage} track={args.track} "
         f"source={args.data_source} topology={args.event_topology} "
         f"seam_cap={args.seam_theta_cap} ising_mode={args.ising_mode} "
+        f"full_event={bool(args.full_event or args.stage == 'L5')} "
         f"gpu_mode={args.gpu_mode} detected_gpus={n_gpus} vram={vram_gib} cpus={os.cpu_count()}",
         flush=True,
     )
@@ -1351,6 +1821,8 @@ def main() -> int:
             flush=True,
         )
         run_stage_l4(args, cfg, jsonl_path)
+        if args.full_event:
+            run_stage_l5(args, cfg, jsonl_path)
     else:
         if args.stage in ("L0", "all"):
             run_stage_l0(args, cfg, jsonl_path)
@@ -1362,6 +1834,8 @@ def main() -> int:
             run_stage_l3(args, cfg, jsonl_path)
         if args.stage == "L4" or (args.stage == "all" and args.ising_mode != "off"):
             run_stage_l4(args, cfg, jsonl_path)
+        if args.stage == "L5" or (args.stage == "all" and args.full_event):
+            run_stage_l5(args, cfg, jsonl_path)
 
     assert "pyqrack" not in sys.modules, "Coordinator leaked pyqrack import!"
     print(f"Done. pyqrack in coordinator sys.modules: {'pyqrack' in sys.modules}", flush=True)

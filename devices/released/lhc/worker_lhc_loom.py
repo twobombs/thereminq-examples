@@ -26,7 +26,7 @@ if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
 from lhc_events import LHCEvent  # noqa: E402
-from lhc_partition import balanced_patch_sizes, partition_lhc_graph  # noqa: E402
+from lhc_partition import auto_plan_n_patches, balanced_patch_sizes, partition_lhc_graph  # noqa: E402
 from lhc_physics import (  # noqa: E402
     build_event_weights,
     compress_evolution_weights,
@@ -56,6 +56,7 @@ DEDUP_KEYS: tuple[str, ...] = (
     "gamma_sign",
     "weight_compression",
     "seam_theta_cap",
+    "gate_prune_tol",
 )
 
 
@@ -151,7 +152,9 @@ def _dedup_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     vals: list[Any] = []
     for k in DEDUP_KEYS:
         v = row.get(k)
-        if isinstance(v, float):
+        if k == "gate_prune_tol":
+            vals.append(round(float(v or 0.0), 10))
+        elif isinstance(v, float):
             vals.append(round(v, 8))
         elif isinstance(v, (list, tuple)):
             vals.append(tuple(int(x) for x in v))
@@ -245,7 +248,26 @@ def consolidate_lhc_parquet(
     return out
 
 
-def _effective_patch_max_qb(task: Mapping[str, Any]) -> int:
+def _resolve_n_patches(task: Mapping[str, Any], vram_gib: float | None = None) -> int:
+    mode = str(task.get("mode", "lhc_loom_fwd"))
+    if mode == "exact_monolithic":
+        return 1
+    raw = int(task.get("n_patches", 1) or 0)
+    if raw > 0:
+        return raw
+    nq = int(task["event"]["nq"])
+    req_mode = str(task.get("gpu_mode", "single")).lower()
+    max_patch_qb = int(task.get("max_patch_qb") or 0)
+    n_pat, _ = auto_plan_n_patches(
+        nq,
+        gpu_mode=req_mode,
+        vram_gib=vram_gib,
+        max_patch_qb=max_patch_qb,
+    )
+    return int(n_pat)
+
+
+def _effective_patch_max_qb(task: Mapping[str, Any], vram_gib: float | None = None) -> int:
     mode = str(task.get("mode", "lhc_loom_fwd"))
     nq = int(task["event"]["nq"])
     if mode == "exact_monolithic":
@@ -253,7 +275,7 @@ def _effective_patch_max_qb(task: Mapping[str, Any]) -> int:
     ps = task.get("patch_sizes")
     if ps:
         return max(int(x) for x in ps)
-    n_patches = int(task.get("n_patches", 1))
+    n_patches = _resolve_n_patches(task, vram_gib=vram_gib)
     return max(balanced_patch_sizes(nq - 1, n_patches))
 
 
@@ -291,8 +313,8 @@ def plan_loom_workers(
         return 0, 1
     cores = max(1, int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 1)))
     total = len(tasks)
-    max_qb = max(_effective_patch_max_qb(t) for t in tasks)
-    max_k = max(1, max(int(t.get("n_patches", 1)) for t in tasks))
+    max_qb = max(_effective_patch_max_qb(t, vram_gib=vram_gib) for t in tasks)
+    max_k = max(1, max(_resolve_n_patches(t, vram_gib=vram_gib) for t in tasks))
     sv_gib = (float(max_k) * float(1 << max_qb) * 16.0) / float(1024 ** 3)
 
     if not is_gpu_batch:
@@ -371,13 +393,14 @@ def _error_record_from_task(task: Mapping[str, Any], status: str, err_msg: str, 
         "p": int(task["p"]),
         "delta": float(task["delta"]),
         "partition_method": str(task.get("partition_method", "abs_weight_kl")),
-        "n_patches": int(task.get("n_patches", 1)),
+        "n_patches": _resolve_n_patches(task),
         "patch_sizes": list(task.get("patch_sizes") or []),
         "anchor": task.get("anchor"),
         "lambda_loom": float(task.get("lambda_loom", 1.0)),
         "gamma_sign": float(task.get("gamma_sign", 1.0)),
         "weight_compression": str(task.get("weight_compression", "rms_tanh")),
         "seam_theta_cap": 0.0 if mode == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
+        "gate_prune_tol": max(0.0, float(task.get("gate_prune_tol", 0.0))),
         "wall_time_s": round(float(wall_s), 4),
         "status": status,
         "error": err_msg,
@@ -418,6 +441,7 @@ def _run_payload_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
     gamma_sign = float(payload.get("gamma_sign", 1.0))
     lambda_loom = float(payload.get("lambda_loom", 1.0))
     shots = int(payload.get("shots", 1000))
+    gate_prune_tol = max(0.0, float(payload.get("gate_prune_tol", 0.0)))
 
     if mode == "exact_monolithic":
         rec = eng.run_lhc_monolithic_exact(
@@ -432,18 +456,23 @@ def _run_payload_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
             shots=shots,
             is_opencl=use_gpu,
             formulation=formulation,
+            gate_prune_tol=gate_prune_tol,
         )
     else:
+        raw_n_patches = int(payload.get("n_patches", 0) or 0)
+        max_patch_qb = int(payload.get("max_patch_qb") or 0)
         part = partition_lhc_graph(
             event=event,
             W_eval=W_eval,
             W_evo=W_evo,
-            n_patches=int(payload["n_patches"]),
+            n_patches=raw_n_patches,
             method=str(payload.get("partition_method", "abs_weight_kl")),
             anchor=(int(payload["anchor"]) if payload.get("anchor") is not None else None),
             anchor_policy=str(payload.get("anchor_policy", "leading_pt")),
+            max_patch_qb=(max_patch_qb if max_patch_qb > 0 else None),
             patch_sizes=payload.get("patch_sizes"),
             seed=int(payload.get("seed", 42)),
+            gpu_mode=str(payload.get("gpu_mode", "single" if use_gpu else "cpu")),
         )
         seam_theta_cap = float(payload.get("seam_theta_cap", 2.6))
         if mode == "lhc_loom_sc":
@@ -464,6 +493,7 @@ def _run_payload_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
                 alpha=float(payload.get("sc_alpha", 0.7)),
                 tol=float(payload.get("sc_tol", 1e-4)),
                 seam_theta_cap=seam_theta_cap,
+                gate_prune_tol=gate_prune_tol,
             )
         else:
             rec = eng.run_lhc_loom_fwd(
@@ -480,6 +510,7 @@ def _run_payload_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
                 is_opencl=use_gpu,
                 formulation=formulation,
                 seam_theta_cap=seam_theta_cap,
+                gate_prune_tol=gate_prune_tol,
             )
 
     # Optionally omit bulky bitstring from telemetry JSONL while keeping summary metrics.
@@ -544,6 +575,8 @@ def dispatch_lhc_task(
     payload = dict(task)
     payload["device"] = dev
     payload["gpu_mode"] = eff_mode
+    if str(payload.get("mode", "lhc_loom_fwd")) != "exact_monolithic" and int(payload.get("n_patches", 1) or 0) <= 0:
+        payload["n_patches"] = _resolve_n_patches(payload, vram_gib=vram_gib)
     payload.setdefault("max_paging_qb", max_pg if dev >= 0 else None)
     payload.setdefault("max_alloc_qb", max_al if dev >= 0 else None)
     payload.setdefault("omp_threads", 1 if dev < 0 else max(1, (os.cpu_count() or 2) // 2))
@@ -566,62 +599,34 @@ def dispatch_lhc_task(
             if line.startswith(JSON_SENTINEL):
                 return dict(json.loads(line[len(JSON_SENTINEL) :]))
         err_tail = (proc.stderr or proc.stdout).strip()[-400:]
-        return {
-            "stage": str(task.get("stage", "custom")),
-            "event_id": str(task["event"]["event_id"]),
-            "data_source": str(task["event"]["source"]),
-            "formulation": str(task.get("formulation", "thrust_2d")),
-            "mode": str(task.get("mode", "lhc_loom_fwd")),
-            "gpu_mode": eff_mode,
-            "nq": int(task["event"]["nq"]),
-            "p": int(task["p"]),
-            "delta": float(task["delta"]),
-            "partition_method": str(task.get("partition_method", "abs_weight_kl")),
-            "n_patches": int(task.get("n_patches", 1)),
-            "patch_sizes": list(task.get("patch_sizes") or []),
-            "anchor": task.get("anchor"),
-            "lambda_loom": float(task.get("lambda_loom", 1.0)),
-            "gamma_sign": float(task.get("gamma_sign", 1.0)),
-            "weight_compression": str(task.get("weight_compression", "rms_tanh")),
-            "seam_theta_cap": 0.0 if str(task.get("mode", "lhc_loom_fwd")) == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
-            "wall_time_s": round(time.perf_counter() - t0, 4),
-            "status": f"error_rc{proc.returncode}",
-            "error": err_tail,
-        }
+        err_rec = _error_record_from_task(
+            {**task, "gpu_mode": eff_mode},
+            status=f"error_rc{proc.returncode}",
+            err_msg=err_tail,
+            wall_s=time.perf_counter() - t0,
+        )
+        return err_rec
     except subprocess.TimeoutExpired:
-        return {
-            "stage": str(task.get("stage", "custom")),
-            "event_id": str(task["event"]["event_id"]),
-            "data_source": str(task["event"]["source"]),
-            "formulation": str(task.get("formulation", "thrust_2d")),
-            "mode": str(task.get("mode", "lhc_loom_fwd")),
-            "gpu_mode": eff_mode,
-            "nq": int(task["event"]["nq"]),
-            "p": int(task["p"]),
-            "delta": float(task["delta"]),
-            "partition_method": str(task.get("partition_method", "abs_weight_kl")),
-            "n_patches": int(task.get("n_patches", 1)),
-            "patch_sizes": list(task.get("patch_sizes") or []),
-            "anchor": task.get("anchor"),
-            "lambda_loom": float(task.get("lambda_loom", 1.0)),
-            "gamma_sign": float(task.get("gamma_sign", 1.0)),
-            "weight_compression": str(task.get("weight_compression", "rms_tanh")),
-            "seam_theta_cap": 0.0 if str(task.get("mode", "lhc_loom_fwd")) == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
-            "wall_time_s": round(time.perf_counter() - t0, 4),
-            "status": "timeout",
-        }
+        to_rec = _error_record_from_task(
+            {**task, "gpu_mode": eff_mode},
+            status="timeout",
+            err_msg="",
+            wall_s=time.perf_counter() - t0,
+        )
+        to_rec.pop("error", None)
+        return to_rec
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
 
 
-def _task_match_key(task: Mapping[str, Any], n_gpus: int) -> tuple[Any, ...]:
+def _task_match_key(task: Mapping[str, Any], n_gpus: int, vram_gib: float | None = None) -> tuple[Any, ...]:
     """Compute DEDUP_KEYS tuple for a pending task dict (matches worker record)."""
     ev = task["event"]
     _dev, eff_mode = route_task_device(task, n_gpus=n_gpus)
     nq = int(ev["nq"])
     mode = str(task.get("mode", "lhc_loom_fwd"))
-    n_patches = 1 if mode == "exact_monolithic" else int(task.get("n_patches", 1))
+    n_patches = 1 if mode == "exact_monolithic" else _resolve_n_patches({**task, "gpu_mode": eff_mode}, vram_gib=vram_gib)
     ps = task.get("patch_sizes")
     if not ps:
         ps = [nq] if mode == "exact_monolithic" else balanced_patch_sizes(nq - 1, n_patches)
@@ -652,6 +657,7 @@ def _task_match_key(task: Mapping[str, Any], n_gpus: int) -> tuple[Any, ...]:
         "gamma_sign": float(task.get("gamma_sign", 1.0)),
         "weight_compression": str(task.get("weight_compression", "rms_tanh")),
         "seam_theta_cap": 0.0 if mode == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
+        "gate_prune_tol": max(0.0, float(task.get("gate_prune_tol", 0.0))),
     }
     return _dedup_key(stub)
 
@@ -728,6 +734,8 @@ def _run_persistent_pool_batch(
         pl = dict(t)
         pl["device"] = int(device)
         pl["gpu_mode"] = eff_mode
+        if str(pl.get("mode", "lhc_loom_fwd")) != "exact_monolithic" and int(pl.get("n_patches", 1) or 0) <= 0:
+            pl["n_patches"] = _resolve_n_patches(pl, vram_gib=vram_gib)
         pl.setdefault("max_paging_qb", max_paging_qb if int(device) >= 0 else None)
         pl.setdefault("max_alloc_qb", max_alloc_qb if int(device) >= 0 else None)
         pl.setdefault("omp_threads", int(omp_threads))
@@ -819,7 +827,7 @@ def run_lhc_sweep(
     skipped = 0
     for task in tasks:
         if resume:
-            k = _task_match_key(task, n_gpus=n_gpus)
+            k = _task_match_key(task, n_gpus=n_gpus, vram_gib=vram_gib)
             if k in existing_ok:
                 results.append(existing_ok[k])
                 skipped += 1

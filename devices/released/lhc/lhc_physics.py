@@ -487,7 +487,8 @@ def solve_exact_reference(
         res["thrust_opt"] = solve_exact_transverse_thrust(event)["thrust_opt"]
         return res
     t2 = solve_exact_transverse_thrust(event)
-    res = _local_search_maxcut(W, seed_bits=t2["opt_bits"], n_restarts=16, anchor=lead_idx)
+    n_restarts = 8 if event.nq >= 200 else 16
+    res = _local_search_maxcut(W, seed_bits=t2["opt_bits"], n_restarts=n_restarts, anchor=lead_idx)
     res["thrust_opt"] = t2["thrust_opt"]
     return res
 
@@ -666,52 +667,57 @@ def _pseudojet_kinematics(e: float, px: float, py: float, pz: float) -> tuple[fl
     return pt, rap, phi
 
 
+def _pseudojet_kinematics_vec(
+    e_arr: np.ndarray,
+    px_arr: np.ndarray,
+    py_arr: np.ndarray,
+    pz_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized (pt, rapidity y, phi) for active E-scheme pseudojets."""
+    pts = np.hypot(px_arr, py_arr)
+    phis = np.arctan2(py_arr, px_arr)
+    ep = np.maximum(1e-12, e_arr + pz_arr)
+    em = np.maximum(1e-12, e_arr - pz_arr)
+    ys = 0.5 * np.log(ep / em)
+    return pts, ys, phis
+
+
 def cluster_pure_exclusive_antikt_2jet(event: LHCEvent) -> dict[str, Any]:
-    """Greedy sequential anti-kT (p=-1) stopping with exactly 2 pseudojets."""
+    """Vectorized greedy sequential anti-kT (p=-1) stopping with exactly 2 pseudojets."""
     t0 = time.perf_counter()
     energy, px, py, pz = event.four_vectors()
-    jets = [
-        {
-            "e": float(energy[i]),
-            "px": float(px[i]),
-            "py": float(py[i]),
-            "pz": float(pz[i]),
-            "members": [i],
-        }
-        for i in range(event.nq)
-    ]
-    while len(jets) > 2:
-        k = len(jets)
-        pts = np.empty(k, dtype=np.float64)
-        ys = np.empty(k, dtype=np.float64)
-        phis = np.empty(k, dtype=np.float64)
-        for i, j in enumerate(jets):
-            pts[i], ys[i], phis[i] = _pseudojet_kinematics(j["e"], j["px"], j["py"], j["pz"])
+    e_arr = energy.astype(np.float64, copy=True)
+    px_arr = px.astype(np.float64, copy=True)
+    py_arr = py.astype(np.float64, copy=True)
+    pz_arr = pz.astype(np.float64, copy=True)
+    members: list[list[int]] = [[i] for i in range(event.nq)]
+
+    while len(members) > 2:
+        k = len(members)
+        pts, ys, phis = _pseudojet_kinematics_vec(e_arr, px_arr, py_arr, pz_arr)
         inv_pt2 = 1.0 / np.maximum(pts * pts, 1e-18)
-        best_d = float("inf")
-        best_pair = (0, 1)
-        for i in range(k):
-            for j in range(i + 1, k):
-                dphi = float(wrap_delta_phi(phis[i] - phis[j]))
-                dr2 = (ys[i] - ys[j]) ** 2 + dphi * dphi
-                dij = min(inv_pt2[i], inv_pt2[j]) * dr2
-                if dij < best_d:
-                    best_d = dij
-                    best_pair = (i, j)
-        a, b = best_pair
-        ja, jb = jets[a], jets[b]
-        merged = {
-            "e": ja["e"] + jb["e"],
-            "px": ja["px"] + jb["px"],
-            "py": ja["py"] + jb["py"],
-            "pz": ja["pz"] + jb["pz"],
-            "members": ja["members"] + jb["members"],
-        }
-        jets[a] = merged
-        del jets[b]
+        dy = ys[:, None] - ys[None, :]
+        dphi = wrap_delta_phi(phis[:, None] - phis[None, :])
+        dr2 = dy * dy + dphi * dphi
+        dij = np.minimum(inv_pt2[:, None], inv_pt2[None, :]) * dr2
+        np.fill_diagonal(dij, np.inf)
+        flat = int(np.argmin(dij))
+        a, b = divmod(flat, k)
+        if a > b:
+            a, b = b, a
+        e_arr[a] += e_arr[b]
+        px_arr[a] += px_arr[b]
+        py_arr[a] += py_arr[b]
+        pz_arr[a] += pz_arr[b]
+        members[a].extend(members[b])
+        e_arr = np.delete(e_arr, b)
+        px_arr = np.delete(px_arr, b)
+        py_arr = np.delete(py_arr, b)
+        pz_arr = np.delete(pz_arr, b)
+        del members[b]
 
     bits = np.zeros(event.nq, dtype=np.uint8)
-    for idx in jets[1]["members"]:
+    for idx in members[1]:
         bits[idx] = 1
     lead_idx = int(np.argmax(event.pt))
     bits = _orient_bits_anchor(bits, anchor=lead_idx)
@@ -730,7 +736,7 @@ def cluster_antikt_exclusive_2jet(
     W_eval: np.ndarray | None = None,
     cut_opt: float | None = None,
 ) -> dict[str, Any]:
-    """E-scheme anti-kT (R=0.4) inclusive clustering mapped to exclusive 2 hemispheres.
+    """Vectorized E-scheme anti-kT (R=0.4) inclusive clustering mapped to exclusive 2 hemispheres.
 
     Runs exact sequential anti-kT (p=-1, radius R=0.4) with beam distance
     d_iB = pT_i^-2 and pairwise d_ij = min(pT_i^-2, pT_j^-2) * DeltaR^2 / R^2.
@@ -740,56 +746,53 @@ def cluster_antikt_exclusive_2jet(
     than 2 inclusive jets are produced.
     """
     t0 = time.perf_counter()
-    r2 = float(R) * float(R)
+    inv_r2 = 1.0 / (float(R) * float(R))
     energy, px, py, pz = event.four_vectors()
-    active = [
-        {
-            "e": float(energy[i]),
-            "px": float(px[i]),
-            "py": float(py[i]),
-            "pz": float(pz[i]),
-            "members": [i],
-        }
-        for i in range(event.nq)
-    ]
-    final_jets: list[dict[str, Any]] = []
+    e_arr = energy.astype(np.float64, copy=True)
+    px_arr = px.astype(np.float64, copy=True)
+    py_arr = py.astype(np.float64, copy=True)
+    pz_arr = pz.astype(np.float64, copy=True)
+    members: list[list[int]] = [[i] for i in range(event.nq)]
+    final_jets: list[tuple[float, float, float, float, list[int]]] = []
 
-    while active:
-        k = len(active)
-        pts = np.empty(k, dtype=np.float64)
-        ys = np.empty(k, dtype=np.float64)
-        phis = np.empty(k, dtype=np.float64)
-        for i, j in enumerate(active):
-            pts[i], ys[i], phis[i] = _pseudojet_kinematics(j["e"], j["px"], j["py"], j["pz"])
+    while members:
+        k = len(members)
+        pts, ys, phis = _pseudojet_kinematics_vec(e_arr, px_arr, py_arr, pz_arr)
         inv_pt2 = 1.0 / np.maximum(pts * pts, 1e-18)
 
-        # Find smallest distance among d_iB and d_ij.
         best_ib = int(np.argmin(inv_pt2))
-        best_d = float(inv_pt2[best_ib])
+        best_db = float(inv_pt2[best_ib])
         best_pair: tuple[int, int] | None = None
 
-        for i in range(k):
-            for j in range(i + 1, k):
-                dphi = float(wrap_delta_phi(phis[i] - phis[j]))
-                dr2 = (ys[i] - ys[j]) ** 2 + dphi * dphi
-                dij = min(inv_pt2[i], inv_pt2[j]) * (dr2 / r2)
-                if dij < best_d:
-                    best_d = dij
-                    best_pair = (i, j)
+        if k > 1:
+            dy = ys[:, None] - ys[None, :]
+            dphi = wrap_delta_phi(phis[:, None] - phis[None, :])
+            dr2 = dy * dy + dphi * dphi
+            dij = np.minimum(inv_pt2[:, None], inv_pt2[None, :]) * (dr2 * inv_r2)
+            np.fill_diagonal(dij, np.inf)
+            flat = int(np.argmin(dij))
+            a, b = divmod(flat, k)
+            if float(dij[a, b]) < best_db:
+                best_pair = (min(a, b), max(a, b))
 
         if best_pair is None:
-            final_jets.append(active.pop(best_ib))
+            final_jets.append((float(e_arr[best_ib]), float(px_arr[best_ib]), float(py_arr[best_ib]), float(pz_arr[best_ib]), members.pop(best_ib)))
+            e_arr = np.delete(e_arr, best_ib)
+            px_arr = np.delete(px_arr, best_ib)
+            py_arr = np.delete(py_arr, best_ib)
+            pz_arr = np.delete(pz_arr, best_ib)
         else:
             a, b = best_pair
-            ja, jb = active[a], active[b]
-            active[a] = {
-                "e": ja["e"] + jb["e"],
-                "px": ja["px"] + jb["px"],
-                "py": ja["py"] + jb["py"],
-                "pz": ja["pz"] + jb["pz"],
-                "members": ja["members"] + jb["members"],
-            }
-            del active[b]
+            e_arr[a] += e_arr[b]
+            px_arr[a] += px_arr[b]
+            py_arr[a] += py_arr[b]
+            pz_arr[a] += pz_arr[b]
+            members[a].extend(members[b])
+            e_arr = np.delete(e_arr, b)
+            px_arr = np.delete(px_arr, b)
+            py_arr = np.delete(py_arr, b)
+            pz_arr = np.delete(pz_arr, b)
+            del members[b]
 
     n_incl = len(final_jets)
     if n_incl < 2:
@@ -798,20 +801,19 @@ def cluster_antikt_exclusive_2jet(
         fallback = True
     else:
         fallback = False
-        final_jets.sort(key=lambda j: -math.hypot(j["px"], j["py"]))
+        final_jets.sort(key=lambda j: -math.hypot(j[1], j[2]))
         seed_a, seed_b = final_jets[0], final_jets[1]
-        _, ya, phia = _pseudojet_kinematics(seed_a["e"], seed_a["px"], seed_a["py"], seed_a["pz"])
-        _, yb, phib = _pseudojet_kinematics(seed_b["e"], seed_b["px"], seed_b["py"], seed_b["pz"])
+        _, ya, phia = _pseudojet_kinematics(seed_a[0], seed_a[1], seed_a[2], seed_a[3])
+        _, yb, phib = _pseudojet_kinematics(seed_b[0], seed_b[1], seed_b[2], seed_b[3])
         bits = np.zeros(event.nq, dtype=np.uint8)
-        for idx in seed_b["members"]:
+        for idx in seed_b[4]:
             bits[idx] = 1
-        # Assign out-of-cone jets to the closer hard jet axis in (y, phi).
         for rem in final_jets[2:]:
-            _, yr, phir = _pseudojet_kinematics(rem["e"], rem["px"], rem["py"], rem["pz"])
+            _, yr, phir = _pseudojet_kinematics(rem[0], rem[1], rem[2], rem[3])
             dra = (yr - ya) ** 2 + float(wrap_delta_phi(phir - phia)) ** 2
             drb = (yr - yb) ** 2 + float(wrap_delta_phi(phir - phib)) ** 2
             lab = 0 if dra <= drb else 1
-            for idx in rem["members"]:
+            for idx in rem[4]:
                 bits[idx] = lab
         lead_idx = int(np.argmax(event.pt))
         bits = _orient_bits_anchor(bits, anchor=lead_idx)
