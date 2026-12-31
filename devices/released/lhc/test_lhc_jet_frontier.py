@@ -342,10 +342,24 @@ def check_lhc_ising_isolation_and_solvers() -> None:
         is_hybrid_refined=True, label_override="hybrid_test",
     )
     assert ref_res["status"] == "ok" and float(ref_res["thrust_ratio"]) >= 0.99
+
+    # Verify spin_glass_solver_bls accepts and respects time_limit_s and sub-precision zeroing.
+    bls_res = qi.run_lhc_ising_solver(
+        ev56, formulation="thrust_2d", solver="spin_glass_solver_bls", quality=2,
+        is_maxcut_gpu=False, bls_time_limit=0.15, time_limit_s=2.0, seed=42, W_eval=W56,
+    )
+    assert bls_res["status"] == "ok" and float(bls_res["thrust_ratio"]) >= 0.99, bls_res
+    W_tiny = np.array([[0.0, 1.0, 1e-8], [1.0, 0.0, -1e-9], [1e-8, -1e-9, 0.0]], dtype=np.float64)
+    W_tiny_norm, _ = qi._prepare_normalized_matrix(W_tiny)
+    eps_exp = 1e-13 if np.dtype(W_tiny_norm.dtype) == np.dtype(np.float64) else 1e-6
+    if 1e-8 < eps_exp:
+        assert float(W_tiny_norm[0, 2]) == 0.0 and float(W_tiny_norm[1, 2]) == 0.0, W_tiny_norm
+
     assert "pyqrack" not in sys.modules, "lhc_ising leaked pyqrack import!"
     print(
         f"[PASS] 13. PyQrackIsing isolation & solvers (56Q isr_3jet bls_refine "
-        f"T/T*={ref_res['thrust_ratio']:.5f}, wall={ref_res['wall_time_ms']:.1f}ms)"
+        f"T/T*={ref_res['thrust_ratio']:.5f}, wall={ref_res['wall_time_ms']:.1f}ms, "
+        f"sgs_bls(tl=2s)={bls_res['thrust_ratio']:.5f})"
     )
 
 

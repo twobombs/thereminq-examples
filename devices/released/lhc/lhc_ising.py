@@ -114,6 +114,8 @@ def _prepare_normalized_matrix(W_eval: np.ndarray) -> tuple[np.ndarray, float]:
     if not np.isfinite(scale) or scale <= 1e-15:
         scale = 1.0
     W_norm = np.ascontiguousarray(W / scale, dtype=target_dtype)
+    eps_cut = 1e-13 if np.dtype(target_dtype) == np.dtype(np.float64) else 1e-6
+    W_norm[np.abs(W_norm) < eps_cut] = target_dtype(0.0)
     return W_norm, scale
 
 
@@ -221,7 +223,7 @@ def run_lhc_ising_solver(
     is_maxcut_gpu: bool = True,
     best_guess: Sequence[int] | np.ndarray | None = None,
     bls_time_limit: float = 0.15,
-    time_limit_s: float = 30.0,
+    time_limit_s: float = 5.0,
     seed: int = 2026,
     ref_info: dict[str, Any] | None = None,
     W_eval: np.ndarray | None = None,
@@ -280,6 +282,8 @@ def run_lhc_ising_solver(
             "is_maxcut_gpu": used_gpu,
             "seed": int(seed),
         }
+        if time_limit_s is not None and float(time_limit_s) > 0.0:
+            kw_base["time_limit"] = float(time_limit_s)
         if guess_arr is not None:
             kw_base["best_guess"] = guess_arr
     else:
@@ -483,7 +487,7 @@ def run_lhc_ising_diversified_ensemble(
     seed_bits: Sequence[int] | np.ndarray | None = None,
     seed_label: str = "ghost_loom",
     bls_time_limit: float = 0.15,
-    time_limit_s: float = 30.0,
+    time_limit_s: float = 5.0,
     seed: int = 2026,
     ref_info: dict[str, Any] | None = None,
     W_eval: np.ndarray | None = None,
@@ -753,7 +757,7 @@ def run_lhc_ising_suite_with_stats(
     warmup: bool = True,
     workers: int = 0,
     bls_time_limit: float = 0.15,
-    time_limit_s: float = 30.0,
+    time_limit_s: float = 5.0,
     seed_bits_map: dict[tuple[str, str], Sequence[int]] | None = None,
     progress: bool = True,
     progress_label: str = "L4-Ising",
@@ -933,7 +937,7 @@ def run_lhc_ising_suite_with_stats(
                 if not done:
                     if progress:
                         elapsed = time.perf_counter() - t_start
-                        active = [_ising_task_label(t) for t in list(pending.values())[:3]]
+                        active = [_ising_task_label(t) for t in list(pending.values())[:6]]
                         print(
                             f"[{progress_label}] heartbeat: {done_count}/{total} done, "
                             f"in_flight={len(pending)}, elapsed={elapsed:.1f}s, active={active}",

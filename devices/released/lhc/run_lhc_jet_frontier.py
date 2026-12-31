@@ -1057,7 +1057,7 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         warmup=True,
         workers=ising_workers,
         bls_time_limit=bls_time_limit,
-        time_limit_s=min(60.0, float(args.timeout_s)),
+        time_limit_s=min(float(args.ising_time_limit_s), float(args.timeout_s)),
         seed_bits_map=seed_bits_map if seed_bits_map else None,
         progress=True,
         progress_label="L4-Ising",
@@ -1386,6 +1386,20 @@ def run_stage_l5(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
     ising_mode = str(args.ising_mode).strip().lower()
     run_loom = ising_mode != "fast_only"
 
+    nq_list = [int(ev.nq) for ev in events]
+    print(
+        f"[L5] Loaded {len(events)} event(s): {min(nq_list)}..{max(nq_list)}Q "
+        f"(auto-tiled, gpu_mode={args.gpu_mode}, vram={vram_gib})",
+        flush=True,
+    )
+    if not run_loom:
+        print(
+            f"[L5] ISING_MODE='fast_only': skipping gate-level Ghost Loom sweep "
+            f"(depths={depth_sched}) and running full-event PyQrackIsing only. "
+            f"Set ISING_MODE='hybrid' or 'off' to execute full-event Ghost Loom circuits.",
+            flush=True,
+        )
+
     for ev in events:
         n_pat, patch_qb = auto_plan_n_patches(
             nq=ev.nq,
@@ -1493,7 +1507,7 @@ def run_stage_l5(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
                 warmup=True,
                 workers=ising_workers,
                 bls_time_limit=float(args.ising_bls_time_s),
-                time_limit_s=min(60.0, float(args.timeout_s)),
+                time_limit_s=min(float(args.ising_time_limit_s), float(args.timeout_s)),
                 seed_bits_map=seed_bits_map if seed_bits_map else None,
                 progress=True,
                 progress_label="L5-Ising",
@@ -1788,6 +1802,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ising-qualities", type=str, default="")
     p.add_argument("--ising-bls-time-s", type=float, default=0.15)
+    p.add_argument("--ising-time-limit-s", type=float, default=5.0)
     p.add_argument("--ising-workers", type=int, default=0)
     return p
 
