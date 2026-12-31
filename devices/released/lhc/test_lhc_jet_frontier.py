@@ -419,6 +419,80 @@ def check_lhc_ising_ensemble_and_plot() -> None:
     )
 
 
+def check_autoscaling_planners_and_persistent_pool() -> None:
+    import lhc_ising as qi  # noqa: PLC0415
+
+    def _stub_tasks(nq: int, n_patches: int, count: int = 12, gpu_mode: str = "single") -> list[dict]:
+        ev = generate_sim_dijet_event(min(nq, 16), event_idx=0, seed=2026)
+        ev_d = ev.to_dict()
+        ev_d["nq"] = nq
+        return [
+            {
+                "stage": "unit",
+                "event": ev_d,
+                "formulation": "thrust_2d",
+                "mode": "lhc_loom_fwd",
+                "gpu_mode": gpu_mode,
+                "n_patches": n_patches,
+                "p": 10 + i,
+                "delta": 0.50,
+                "weight_compression": "max_norm",
+                "seam_theta_cap": 2.6,
+                "shots": 100,
+            }
+            for i in range(count)
+        ]
+
+    # Synthetic 12-core / 22.5 GiB NVIDIA L4 VRAM/CPU scaling assertions
+    nw_56, _ = wk.plan_loom_workers(_stub_tasks(56, 3), n_gpus=1, vram_gib=22.5, workers=0, cpu_cores=12, is_gpu_batch=True)
+    nw_93, _ = wk.plan_loom_workers(_stub_tasks(93, 4), n_gpus=1, vram_gib=22.5, workers=0, cpu_cores=12, is_gpu_batch=True)
+    nw_28, _ = wk.plan_loom_workers(_stub_tasks(56, 2), n_gpus=1, vram_gib=22.5, workers=0, cpu_cores=12, is_gpu_batch=True)
+    nw_cpu, _ = wk.plan_loom_workers(_stub_tasks(15, 3, gpu_mode="cpu"), n_gpus=0, vram_gib=None, workers=0, cpu_cores=12, ram_gib=52.9, is_gpu_batch=False)
+    assert nw_56 == 6, f"Expected 6 GPU workers for 56Q 3x19Q on L4, got {nw_56}"
+    assert nw_93 == 4, f"Expected 4 GPU workers for 93Q 4x23Q on L4, got {nw_93}"
+    assert nw_28 == 1, f"Expected 1 GPU worker for 56Q 2x28Q on L4, got {nw_28}"
+    assert nw_cpu == 11, f"Expected 11 CPU workers on 12-core L4 host, got {nw_cpu}"
+
+    iw_gpu, _ = qi.plan_ising_workers(total=188, is_maxcut_gpu=True, workers=0, cpu_cores=12, vram_gib=22.5)
+    iw_cpu, _ = qi.plan_ising_workers(total=188, is_maxcut_gpu=False, workers=0, cpu_cores=12, vram_gib=None)
+    iw_4g, _ = qi.plan_ising_workers(total=188, is_maxcut_gpu=True, workers=0, cpu_cores=12, vram_gib=4.0)
+    assert iw_gpu == 12, f"Expected 12 Ising GPU workers on L4, got {iw_gpu}"
+    assert iw_cpu == 12, f"Expected 12 Ising CPU workers on 12-core host, got {iw_cpu}"
+    assert iw_4g == 4, f"Expected 4 Ising GPU workers on 4 GiB VRAM, got {iw_4g}"
+
+    # Live 4-task persistent spawn pool sweep on 15Q 3x5Q (CPU)
+    ev15 = generate_sim_dijet_event(15, event_idx=0, seed=2026)
+    pool_tasks = [
+        {
+            "stage": "unit_pool",
+            "event": ev15.to_dict(),
+            "formulation": "thrust_2d",
+            "mode": "lhc_loom_fwd",
+            "gpu_mode": "cpu",
+            "n_patches": 3,
+            "p": p_val,
+            "delta": 0.50,
+            "weight_compression": "max_norm",
+            "seam_theta_cap": 2.6,
+            "lambda_loom": 1.0,
+            "gamma_sign": 1.0,
+            "shots": 100,
+        }
+        for p_val in (5, 8, 10, 12)
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        jp = Path(td) / "pool_smoke.jsonl"
+        recs = wk.run_lhc_sweep(pool_tasks, jsonl_path=jp, workers=2, resume=False, timeout_s=120.0, label="pool-smoke")
+        assert len(recs) == 4
+        assert all(r.get("status") == "ok" and float(r.get("r_factorized", 0.0)) > 0.6 for r in recs), recs
+    assert "pyqrack" not in sys.modules, "Persistent spawn pool leaked pyqrack into coordinator!"
+    print(
+        f"[PASS] 15. Autoscaling planners & persistent spawn pool "
+        f"(L4: 56Q={nw_56}w, 93Q={nw_93}w, 2x28Q={nw_28}w, CPU={nw_cpu}w; "
+        f"Ising: GPU={iw_gpu}w, CPU={iw_cpu}w, 4G={iw_4g}w)"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unit & integration tests for LHC Jet Clustering track.")
     parser.add_argument("--unit-only", action="store_true", help="Skip live PyQrack subprocess check.")
@@ -444,6 +518,10 @@ def main() -> int:
     check_isr3jet_stress_topology()
     check_lhc_ising_isolation_and_solvers()
     check_lhc_ising_ensemble_and_plot()
+    if not args.unit_only:
+        check_autoscaling_planners_and_persistent_pool()
+    else:
+        print("[SKIP] 15. Autoscaling planners & persistent pool (--unit-only)")
     print("=== ALL TESTS PASSED ===")
     return 0
 

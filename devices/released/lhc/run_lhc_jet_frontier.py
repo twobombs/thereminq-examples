@@ -1035,6 +1035,7 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
             if ev.event_id in loom_bits_map:
                 seed_bits_map[(ev.event_id, "thrust_2d")] = loom_bits_map[ev.event_id]
 
+    ising_workers = int(args.ising_workers) if int(args.ising_workers) > 0 else int(args.workers)
     suite_stats = qi.run_lhc_ising_suite_with_stats(
         events_by_formulation=events_by_form,
         solvers=solvers,
@@ -1043,7 +1044,7 @@ def run_stage_l4(args: argparse.Namespace, cfg: dict[str, Any], jsonl_path: Path
         out_jsonl=ising_jsonl,
         seed=int(args.seed),
         warmup=True,
-        workers=int(args.ising_workers),
+        workers=ising_workers,
         bls_time_limit=bls_time_limit,
         time_limit_s=min(60.0, float(args.timeout_s)),
         seed_bits_map=seed_bits_map if seed_bits_map else None,

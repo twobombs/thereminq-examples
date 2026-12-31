@@ -12,6 +12,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -75,6 +76,26 @@ def probe_gpu_vram_gib() -> tuple[int, float | None]:
     except Exception:
         pass
     return 0, None
+
+
+def probe_ram_gib() -> float:
+    """Return available (or total) host RAM in GiB with safe fallback."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        try:
+            avail_kb: float | None = None
+            total_kb: float | None = None
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    avail_kb = float(line.split()[1])
+                elif line.startswith("MemTotal:"):
+                    total_kb = float(line.split()[1])
+            chosen = avail_kb if (avail_kb is not None and avail_kb > 0.0) else total_kb
+            if chosen is not None and chosen > 0.0:
+                return float(chosen) / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    return 16.0
 
 
 def choose_paging_qb(vram_gib: float | None) -> tuple[int, int]:
@@ -246,22 +267,126 @@ def route_task_device(task: Mapping[str, Any], n_gpus: int, auto_cpu_qb: int = 1
     return 0, "single"
 
 
-def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
-    """Executed strictly inside an isolated child OS process."""
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-    device = int(payload["device"])
-    max_paging_qb = payload.get("max_paging_qb")
-    max_alloc_qb = payload.get("max_alloc_qb")
-    omp_threads = payload.get("omp_threads", 1)
+def _ensure_module_dir_on_pythonpath() -> None:
+    d = str(MODULE_DIR)
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    cur = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    if d not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([d] + parts) if parts else d
 
+
+def plan_loom_workers(
+    tasks: Sequence[Mapping[str, Any]],
+    n_gpus: int,
+    vram_gib: float | None,
+    workers: int = 0,
+    cpu_cores: int | None = None,
+    ram_gib: float | None = None,
+    is_gpu_batch: bool = False,
+) -> tuple[int, int]:
+    """Return (n_workers, omp_threads_per_worker) sized to CPU, RAM, and VRAM."""
+    if not tasks:
+        return 0, 1
+    cores = max(1, int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 1)))
+    total = len(tasks)
+    max_qb = max(_effective_patch_max_qb(t) for t in tasks)
+    max_k = max(1, max(int(t.get("n_patches", 1)) for t in tasks))
+    sv_gib = (float(max_k) * float(1 << max_qb) * 16.0) / float(1024 ** 3)
+
+    if not is_gpu_batch:
+        ram_avail = float(ram_gib) if (ram_gib is not None and float(ram_gib) > 0.0) else probe_ram_gib()
+        ram_per_worker_gib = 0.35 + sv_gib
+        ram_cap = max(1, int((ram_avail * 0.75) // ram_per_worker_gib))
+        if int(workers) > 0:
+            n_w = max(1, min(int(workers), total))
+        else:
+            cpu_target = max(1, cores - 1) if cores >= 4 else cores
+            n_w = max(1, min(cpu_target, ram_cap, total))
+        omp_threads = 1 if n_w >= max(2, cores // 2) else max(1, cores // n_w)
+        return n_w, omp_threads
+
+    gpu_count = max(1, int(n_gpus))
+    vram_avail = float(vram_gib) if (vram_gib is not None and float(vram_gib) > 0.0) else 8.0
+    vram_per_worker_gib = 0.65 + sv_gib
+    per_gpu_vram_cap = max(1, int((vram_avail * 0.75) // vram_per_worker_gib))
+    vram_cap = per_gpu_vram_cap * gpu_count
+
+    if max_qb <= 20:
+        tier_cap = min(6 * gpu_count, max(2, cores // 2))
+    elif max_qb <= 24:
+        tier_cap = min(4 * gpu_count, max(2, cores // 3))
+    elif max_qb <= 26:
+        tier_cap = 2 * gpu_count
+    else:
+        tier_cap = 1 * gpu_count
+
+    if int(workers) > 0:
+        n_w = max(1, min(int(workers), vram_cap, total))
+    else:
+        n_w = max(1, min(tier_cap, vram_cap, cores, total))
+    omp_threads = 1 if n_w >= max(2, cores // 2) else max(1, cores // n_w)
+    return n_w, omp_threads
+
+
+def _gpu_memory_tier(task: Mapping[str, Any]) -> str:
+    qb = _effective_patch_max_qb(task)
+    if qb <= 20:
+        return "small_le20q"
+    if qb <= 24:
+        return "med_21_24q"
+    if qb <= 26:
+        return "large_25_26q"
+    return "xl_ge27q"
+
+
+def _loom_pool_init(
+    device: int,
+    max_paging_qb: int | None,
+    max_alloc_qb: int | None,
+    omp_threads: int,
+) -> None:
+    """Persistent spawn-pool initializer: configure QRACK_* ONCE before importing pyqrack."""
+    _ensure_module_dir_on_pythonpath()
     apply_pre_import_env(
-        device=device,
+        device=int(device),
         max_paging_qb=max_paging_qb,
         max_alloc_qb=max_alloc_qb,
-        omp_threads=omp_threads,
+        omp_threads=int(omp_threads),
     )
+    import lhc_loom_engine  # noqa: F401, PLC0415
 
-    # Import PyQrack engine ONLY after pre-import env setup.
+
+def _error_record_from_task(task: Mapping[str, Any], status: str, err_msg: str, wall_s: float = 0.0) -> dict[str, Any]:
+    mode = str(task.get("mode", "lhc_loom_fwd"))
+    return {
+        "stage": str(task.get("stage", "custom")),
+        "event_id": str(task["event"]["event_id"]),
+        "data_source": str(task["event"]["source"]),
+        "formulation": str(task.get("formulation", "thrust_2d")),
+        "mode": mode,
+        "gpu_mode": str(task.get("gpu_mode", "cpu")),
+        "nq": int(task["event"]["nq"]),
+        "p": int(task["p"]),
+        "delta": float(task["delta"]),
+        "partition_method": str(task.get("partition_method", "abs_weight_kl")),
+        "n_patches": int(task.get("n_patches", 1)),
+        "patch_sizes": list(task.get("patch_sizes") or []),
+        "anchor": task.get("anchor"),
+        "lambda_loom": float(task.get("lambda_loom", 1.0)),
+        "gamma_sign": float(task.get("gamma_sign", 1.0)),
+        "weight_compression": str(task.get("weight_compression", "rms_tanh")),
+        "seam_theta_cap": 0.0 if mode == "exact_monolithic" else float(task.get("seam_theta_cap", 2.6)),
+        "wall_time_s": round(float(wall_s), 4),
+        "status": status,
+        "error": err_msg,
+    }
+
+
+def _run_payload_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Run one LHC simulation payload inside an already-configured worker process."""
+    device = int(payload["device"])
     import lhc_loom_engine as eng  # noqa: PLC0415
 
     event = LHCEvent.from_dict(payload["event"])
@@ -376,6 +501,32 @@ def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
     rec["anchor_label"] = str(payload.get("anchor_label", "leading_pt"))
     rec["routed_device"] = device
     return rec
+
+
+def _loom_pool_run(payload: dict[str, Any]) -> dict[str, Any]:
+    """Executed inside an already-initialized persistent spawn pool worker."""
+    t0 = time.perf_counter()
+    try:
+        return _run_payload_dict(payload)
+    except Exception as exc:
+        return _error_record_from_task(
+            payload,
+            status="exception",
+            err_msg=f"{type(exc).__name__}: {exc}",
+            wall_s=time.perf_counter() - t0,
+        )
+
+
+def _execute_worker_payload(payload_path: Path) -> dict[str, Any]:
+    """Executed strictly inside an isolated child OS process."""
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    apply_pre_import_env(
+        device=int(payload["device"]),
+        max_paging_qb=payload.get("max_paging_qb"),
+        max_alloc_qb=payload.get("max_alloc_qb"),
+        omp_threads=payload.get("omp_threads", 1),
+    )
+    return _run_payload_dict(payload)
 
 
 def dispatch_lhc_task(
@@ -528,6 +679,124 @@ def _format_progress(idx: int, total: int, rec: Mapping[str, Any]) -> str:
     )
 
 
+def _task_short_label(task: Mapping[str, Any]) -> str:
+    ev = task.get("event", {})
+    return f"{ev.get('event_id', '?')}:{task.get('formulation', '?')}:p={task.get('p', '?')}"
+
+
+def _run_persistent_pool_batch(
+    batch: Sequence[Mapping[str, Any]],
+    *,
+    device: int,
+    eff_mode: str,
+    n_workers: int,
+    omp_threads: int,
+    max_paging_qb: int | None,
+    max_alloc_qb: int | None,
+    timeout_s: float,
+    n_gpus: int,
+    vram_gib: float | None,
+    jsonl_path: Path | str,
+    label: str,
+    tier_tag: str,
+    done_start: int,
+    total_pend: int,
+    heartbeat_s: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Execute a homogeneous batch in a persistent spawn pool with heartbeat & fallback."""
+    out: list[dict[str, Any]] = []
+    done_cnt = int(done_start)
+
+    if len(batch) == 1 or int(n_workers) <= 1:
+        if len(batch) == 1:
+            t = batch[0]
+            rec = dispatch_lhc_task(t, timeout_s, n_gpus, vram_gib)
+            append_jsonl(jsonl_path, rec)
+            out.append(rec)
+            done_cnt += 1
+            print(_format_progress(done_cnt, total_pend, rec), flush=True)
+            return out
+
+    # Prepare payloads sorted LPT-first by (p, nq) descending to avoid long-tail stragglers.
+    lpt_tasks = sorted(
+        batch,
+        key=lambda t: (int(t.get("p", 0)), int(t["event"].get("nq", 0))),
+        reverse=True,
+    )
+    payloads: list[dict[str, Any]] = []
+    for t in lpt_tasks:
+        pl = dict(t)
+        pl["device"] = int(device)
+        pl["gpu_mode"] = eff_mode
+        pl.setdefault("max_paging_qb", max_paging_qb if int(device) >= 0 else None)
+        pl.setdefault("max_alloc_qb", max_alloc_qb if int(device) >= 0 else None)
+        pl.setdefault("omp_threads", int(omp_threads))
+        payloads.append(pl)
+
+    _ensure_module_dir_on_pythonpath()
+    t_start = time.perf_counter()
+    print(
+        f"[{label}] dispatching {len(payloads)} {tier_tag} task(s) across "
+        f"{int(n_workers)} persistent spawn worker(s) (dev={device}, omp={omp_threads})",
+        flush=True,
+    )
+    ctx = multiprocessing.get_context("spawn")
+    completed_keys: set[int] = set()
+    remaining: list[dict[str, Any]] = []
+    pool_failed = False
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=int(n_workers),
+            mp_context=ctx,
+            initializer=_loom_pool_init,
+            initargs=(int(device), max_paging_qb if int(device) >= 0 else None, max_alloc_qb if int(device) >= 0 else None, int(omp_threads)),
+        ) as pool:
+            pending: dict[concurrent.futures.Future[dict[str, Any]], dict[str, Any]] = {
+                pool.submit(_loom_pool_run, pl): pl for pl in payloads
+            }
+            while pending:
+                done, _ = concurrent.futures.wait(
+                    list(pending.keys()),
+                    timeout=max(1.0, float(heartbeat_s)),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done:
+                    elapsed = time.perf_counter() - t_start
+                    active = [_task_short_label(pl) for pl in list(pending.values())[:3]]
+                    print(
+                        f"[{label}] heartbeat ({tier_tag}): {done_cnt}/{total_pend} done, "
+                        f"in_flight={len(pending)}, elapsed={elapsed:.1f}s, active={active}",
+                        flush=True,
+                    )
+                    continue
+                for fut in done:
+                    pl = pending.pop(fut)
+                    rec = fut.result()
+                    completed_keys.add(id(pl))
+                    append_jsonl(jsonl_path, rec)
+                    out.append(rec)
+                    done_cnt += 1
+                    print(_format_progress(done_cnt, total_pend, rec), flush=True)
+    except concurrent.futures.process.BrokenProcessPool as exc:
+        pool_failed = True
+        remaining = [pl for pl in payloads if id(pl) not in completed_keys]
+        print(
+            f"[{label}] WARNING: persistent pool broke ({exc}); falling back to "
+            f"per-task subprocess dispatch for {len(remaining)} remaining task(s).",
+            flush=True,
+        )
+
+    if pool_failed and remaining:
+        for pl in remaining:
+            rec = dispatch_lhc_task(pl, timeout_s, n_gpus, vram_gib)
+            append_jsonl(jsonl_path, rec)
+            out.append(rec)
+            done_cnt += 1
+            print(_format_progress(done_cnt, total_pend, rec), flush=True)
+
+    return out
+
+
 def run_lhc_sweep(
     tasks: Sequence[Mapping[str, Any]],
     jsonl_path: Path | str = DEFAULT_JSONL_PATH,
@@ -536,8 +805,9 @@ def run_lhc_sweep(
     timeout_s: float = 3600.0,
     label: str = "sweep",
 ) -> list[dict[str, Any]]:
-    """Run a batch of LHC tasks (CPU parallel, GPU sequential) with live progress."""
+    """Run a batch of LHC tasks using autoscaled persistent spawn pools with live progress."""
     n_gpus, vram_gib = probe_gpu_vram_gib()
+    ram_gib = probe_ram_gib()
     existing_ok: dict[tuple[Any, ...], dict[str, Any]] = {}
     if resume:
         for row in deduplicate_lhc_rows(load_jsonl(jsonl_path)):
@@ -558,18 +828,19 @@ def run_lhc_sweep(
 
     print(
         f"[{label}] total={len(tasks)} pending={len(pending)} resumed={skipped} "
-        f"gpus={n_gpus} vram={vram_gib}",
+        f"gpus={n_gpus} vram={vram_gib} ram={ram_gib:.1f}GiB",
         flush=True,
     )
     if not pending:
         return results
 
     cpu_tasks: list[Mapping[str, Any]] = []
-    gpu_tasks: list[Mapping[str, Any]] = []
+    gpu_tiers: dict[str, list[Mapping[str, Any]]] = {}
     for t in pending:
         dev, _ = route_task_device(t, n_gpus=n_gpus)
         if dev >= 0:
-            gpu_tasks.append(t)
+            tier = _gpu_memory_tier(t)
+            gpu_tiers.setdefault(tier, []).append(t)
         else:
             cpu_tasks.append(t)
 
@@ -577,30 +848,90 @@ def run_lhc_sweep(
     done_cnt = 0
 
     if cpu_tasks:
-        max_w = int(workers) if int(workers) > 0 else max(1, (os.cpu_count() or 2) // 2)
-        n_w = min(max_w, len(cpu_tasks))
-        print(f"[{label}] dispatching {len(cpu_tasks)} CPU tasks across {n_w} worker(s)", flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
-            futs = [
-                ex.submit(dispatch_lhc_task, t, timeout_s, n_gpus, vram_gib)
-                for t in cpu_tasks
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                rec = fut.result()
-                append_jsonl(jsonl_path, rec)
-                results.append(rec)
-                done_cnt += 1
-                print(_format_progress(done_cnt, total_pend, rec), flush=True)
+        n_w, omp = plan_loom_workers(
+            cpu_tasks, n_gpus=0, vram_gib=None, workers=workers, ram_gib=ram_gib, is_gpu_batch=False
+        )
+        batch_recs = _run_persistent_pool_batch(
+            cpu_tasks,
+            device=-1,
+            eff_mode="cpu",
+            n_workers=n_w,
+            omp_threads=omp,
+            max_paging_qb=None,
+            max_alloc_qb=None,
+            timeout_s=timeout_s,
+            n_gpus=n_gpus,
+            vram_gib=vram_gib,
+            jsonl_path=jsonl_path,
+            label=label,
+            tier_tag="CPU",
+            done_start=done_cnt,
+            total_pend=total_pend,
+        )
+        results.extend(batch_recs)
+        done_cnt += len(batch_recs)
 
-    if gpu_tasks:
-        print(f"[{label}] dispatching {len(gpu_tasks)} GPU tasks sequentially (1 worker)", flush=True)
-        for t in gpu_tasks:
-            rec = dispatch_lhc_task(t, timeout_s, n_gpus, vram_gib)
-            append_jsonl(jsonl_path, rec)
-            results.append(rec)
-            done_cnt += 1
-            print(_format_progress(done_cnt, total_pend, rec), flush=True)
+    tier_order = ("small_le20q", "med_21_24q", "large_25_26q", "xl_ge27q")
+    max_pg, max_al = choose_paging_qb(vram_gib)
+    for tier in tier_order:
+        t_tasks = gpu_tiers.get(tier)
+        if not t_tasks:
+            continue
+        n_w, omp = plan_loom_workers(
+            t_tasks, n_gpus=n_gpus, vram_gib=vram_gib, workers=workers, ram_gib=ram_gib, is_gpu_batch=True
+        )
+        if n_gpus <= 1 or len(t_tasks) == 1:
+            batch_recs = _run_persistent_pool_batch(
+                t_tasks,
+                device=0,
+                eff_mode="single",
+                n_workers=n_w,
+                omp_threads=omp,
+                max_paging_qb=max_pg,
+                max_alloc_qb=max_al,
+                timeout_s=timeout_s,
+                n_gpus=n_gpus,
+                vram_gib=vram_gib,
+                jsonl_path=jsonl_path,
+                label=label,
+                tier_tag=f"GPU/{tier}",
+                done_start=done_cnt,
+                total_pend=total_pend,
+            )
+            results.extend(batch_recs)
+            done_cnt += len(batch_recs)
+        else:
+            # Multi-GPU: split tier across per-device pools (zero Manager overhead).
+            per_dev_w = max(1, n_w // n_gpus)
+            shards = [t_tasks[d::n_gpus] for d in range(n_gpus) if t_tasks[d::n_gpus]]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as dev_ex:
+                futs = [
+                    dev_ex.submit(
+                        _run_persistent_pool_batch,
+                        shard,
+                        device=d_idx,
+                        eff_mode="single",
+                        n_workers=min(per_dev_w, len(shard)),
+                        omp_threads=omp,
+                        max_paging_qb=max_pg,
+                        max_alloc_qb=max_al,
+                        timeout_s=timeout_s,
+                        n_gpus=n_gpus,
+                        vram_gib=vram_gib,
+                        jsonl_path=jsonl_path,
+                        label=label,
+                        tier_tag=f"GPU{d_idx}/{tier}",
+                        done_start=done_cnt,
+                        total_pend=total_pend,
+                    )
+                    for d_idx, shard in enumerate(shards)
+                ]
+                for fut in futs:
+                    shard_recs = fut.result()
+                    results.extend(shard_recs)
+                    done_cnt += len(shard_recs)
 
+    assert "pyqrack" not in sys.modules, "Coordinator leaked pyqrack import!"
     return results
 
 

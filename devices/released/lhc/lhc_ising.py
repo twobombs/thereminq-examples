@@ -710,6 +710,39 @@ def _ising_worker_run(task: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     return idx, row
 
 
+def plan_ising_workers(
+    total: int,
+    is_maxcut_gpu: bool,
+    workers: int = 0,
+    cpu_cores: int | None = None,
+    vram_gib: float | None = None,
+) -> tuple[int, int]:
+    """Return (n_workers, threads_per_worker) sized to CPU cores and GPU VRAM."""
+    if total <= 0:
+        return 0, 1
+    cores = max(1, int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 1)))
+    if total <= 2 and int(workers) <= 0:
+        return 1, cores
+    if int(workers) > 0:
+        n_w = max(1, min(int(workers), total))
+    elif is_maxcut_gpu:
+        vram_avail = float(vram_gib) if (vram_gib is not None and float(vram_gib) > 0.0) else 8.0
+        vram_cap = max(1, int((vram_avail * 0.65) // 0.55))
+        n_w = max(1, min(cores, vram_cap, 12, total))
+    else:
+        n_w = max(1, min(cores, total))
+    threads_per_worker = 1 if n_w >= max(2, cores // 2) else max(1, cores // n_w)
+    return n_w, threads_per_worker
+
+
+def _ising_task_label(task: dict[str, Any]) -> str:
+    ev = task.get("event", {})
+    return (
+        f"{ev.get('event_id', '?')}:{task.get('formulation', '?')}:"
+        f"{task.get('solver_label') or task.get('solver', '?')}(q={task.get('quality', '?')})"
+    )
+
+
 def run_lhc_ising_suite_with_stats(
     events_by_formulation: dict[str, list[tuple[LHCEvent, dict[str, Any]]]],
     solvers: Sequence[str] = ("spin_glass_solver", "maxcut_tfim", "spin_glass_solver_bls"),
@@ -725,6 +758,7 @@ def run_lhc_ising_suite_with_stats(
     progress: bool = True,
     progress_label: str = "L4-Ising",
     stage: str = "L4",
+    heartbeat_s: float = 10.0,
 ) -> dict[str, Any]:
     """Run PyQrackIsing across formulations/events with optional spawned LPT pool."""
     assert "pyqrack" not in sys.modules, "lhc_ising must NEVER import pyqrack!"
@@ -814,22 +848,19 @@ def run_lhc_ising_suite_with_stats(
             "parallel_speedup": 1.0,
         }
 
-    cpu_cores = max(1, int(os.cpu_count() or 1))
-    if int(workers) <= 0:
-        if total <= 6:
-            n_workers = 1
-        elif is_maxcut_gpu and _has_opencl_gpu():
-            n_workers = min(4, cpu_cores, total)
-        else:
-            n_workers = min(max(1, cpu_cores // 2), 6, total)
-    else:
-        n_workers = max(1, min(int(workers), total))
-    if total <= 6 and int(workers) <= 0:
-        n_workers = 1
+    use_gpu_pool = bool(is_maxcut_gpu) and _has_opencl_gpu()
+    _n_gpus, vram_gib = wk.probe_gpu_vram_gib() if use_gpu_pool else (0, None)
+    n_workers, threads_per_worker = plan_ising_workers(
+        total=total,
+        is_maxcut_gpu=use_gpu_pool,
+        workers=int(workers),
+        vram_gib=vram_gib,
+    )
 
     results_by_idx: dict[int, dict[str, Any]] = {}
     print_every = 1 if total <= 24 else max(1, total // 10)
     jp = Path(out_jsonl) if out_jsonl is not None else None
+    hb_timeout = max(1.0, float(heartbeat_s))
 
     if n_workers == 1:
         if warmup and solvers:
@@ -839,7 +870,7 @@ def run_lhc_ising_suite_with_stats(
         if progress:
             print(
                 f"[{progress_label}] Running {total} task(s) sequentially "
-                f"(workers=1, gpu={bool(is_maxcut_gpu and _has_opencl_gpu())})",
+                f"(workers=1, threads={threads_per_worker}, gpu={use_gpu_pool})",
                 flush=True,
             )
         t_start = time.perf_counter()
@@ -864,7 +895,6 @@ def run_lhc_ising_suite_with_stats(
                 print(f"[{progress_label}] Pre-warming Numba JIT cache on CPU...", flush=True)
             _warmup_lhc_ising_solvers(solvers, is_maxcut_gpu=False, seed=seed)
         _ensure_module_dir_on_pythonpath()
-        threads_per_worker = max(1, cpu_cores // n_workers)
         solver_weight = {
             "bls_refine": 3,
             "spin_glass_solver_bls": 3,
@@ -879,7 +909,7 @@ def run_lhc_ising_suite_with_stats(
         if progress:
             print(
                 f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
-                f"(threads/worker={threads_per_worker}, gpu={bool(is_maxcut_gpu and _has_opencl_gpu())})",
+                f"(threads/worker={threads_per_worker}, gpu={use_gpu_pool}, vram={vram_gib})",
                 flush=True,
             )
         t_start = time.perf_counter()
@@ -891,21 +921,40 @@ def run_lhc_ising_suite_with_stats(
             initializer=_ising_worker_init,
             initargs=(tuple(solvers), bool(is_maxcut_gpu), bool(warmup), int(seed), int(threads_per_worker)),
         ) as pool:
-            futs = [pool.submit(_ising_worker_run, t) for t in lpt_tasks]
-            for fut in concurrent.futures.as_completed(futs):
-                t_idx, row = fut.result()
-                results_by_idx[t_idx] = row
-                done_count += 1
-                if jp is not None:
-                    wk.append_jsonl(jp, row)
-                if progress and (done_count == total or done_count % print_every == 0):
-                    print(
-                        f"  [{done_count:3d}/{total:3d}] {row['status']:4s} "
-                        f"{row['event_id']} {row['formulation']} {row['solver_label']} "
-                        f"q={row['quality']} r={row['r']} T/T*={row['thrust_ratio']} "
-                        f"{row['wall_time_ms']:.1f}ms (gpu={row['used_gpu']})",
-                        flush=True,
-                    )
+            pending: dict[concurrent.futures.Future[tuple[int, dict[str, Any]]], dict[str, Any]] = {
+                pool.submit(_ising_worker_run, t): t for t in lpt_tasks
+            }
+            while pending:
+                done, _ = concurrent.futures.wait(
+                    list(pending.keys()),
+                    timeout=hb_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done:
+                    if progress:
+                        elapsed = time.perf_counter() - t_start
+                        active = [_ising_task_label(t) for t in list(pending.values())[:3]]
+                        print(
+                            f"[{progress_label}] heartbeat: {done_count}/{total} done, "
+                            f"in_flight={len(pending)}, elapsed={elapsed:.1f}s, active={active}",
+                            flush=True,
+                        )
+                    continue
+                for fut in done:
+                    pending.pop(fut)
+                    t_idx, row = fut.result()
+                    results_by_idx[t_idx] = row
+                    done_count += 1
+                    if jp is not None:
+                        wk.append_jsonl(jp, row)
+                    if progress and (done_count == total or done_count % print_every == 0):
+                        print(
+                            f"  [{done_count:3d}/{total:3d}] {row['status']:4s} "
+                            f"{row['event_id']} {row['formulation']} {row['solver_label']} "
+                            f"q={row['quality']} r={row['r']} T/T*={row['thrust_ratio']} "
+                            f"{row['wall_time_ms']:.1f}ms (gpu={row['used_gpu']})",
+                            flush=True,
+                        )
         batch_wall_s = time.perf_counter() - t_start
 
     rows = [results_by_idx[i] for i in range(total)]
@@ -934,6 +983,7 @@ __all__ = [
     "consolidate_ising_parquet",
     "deduplicate_ising_rows",
     "is_pyqrackising_available",
+    "plan_ising_workers",
     "run_lhc_ising_diversified_ensemble",
     "run_lhc_ising_solver",
     "run_lhc_ising_suite_with_stats",
